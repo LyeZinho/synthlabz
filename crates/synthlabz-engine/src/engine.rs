@@ -93,7 +93,8 @@ pub fn instantiate(
         let empty = crate::graph::Graph::new();
         let inner = node.subgraph.as_deref().unwrap_or(&empty);
         let voices = node.params.get(PARAM_VOICES).copied().unwrap_or(1.0).round() as usize;
-        let c = Container::build(inner, voices, sample_rate, monitor.unwrap_or_default())?;
+        let macros = crate::macros::compile(node);
+        let c = Container::build(inner, voices, sample_rate, monitor.unwrap_or_default(), macros)?;
         return Ok(NodeInstance::with_processor(desc, &node.params, sample_rate, Box::new(c)));
     }
     Ok(NodeInstance::new(desc, &node.params, sample_rate))
@@ -138,6 +139,11 @@ pub enum Command {
         value: f32,
     },
     SwapPlan(Box<Plan>),
+    /// Replaces the macro table of the container in `slot`.
+    SetMacros {
+        slot: u32,
+        table: crate::macros::MacroTable,
+    },
     /// Replaces the MIDI Learn table.
     SetBindings(crate::midimap::BindingTable),
     SetPlaying(bool),
@@ -158,6 +164,7 @@ pub enum Garbage {
     Node(#[allow(dead_code)] Box<NodeInstance>),
     Plan(#[allow(dead_code)] Box<Plan>),
     Bindings(#[allow(dead_code)] crate::midimap::BindingTable),
+    Macros(#[allow(dead_code)] crate::macros::MacroTable),
 }
 
 /// Monotonic clock shared by event producers and the audio thread.
@@ -511,6 +518,13 @@ impl AudioEngine {
                     if let Some(old) = self.plan.replace(plan) {
                         self.retire(Garbage::Plan(old));
                     }
+                }
+                Command::SetMacros { slot, table } => {
+                    let old = match self.nodes.get_mut(slot as usize) {
+                        Some(Some(n)) => n.processor.swap_macros(table),
+                        _ => table,
+                    };
+                    self.retire(Garbage::Macros(old));
                 }
                 Command::SetBindings(table) => {
                     let old = std::mem::replace(&mut self.bindings, table);

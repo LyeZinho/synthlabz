@@ -79,6 +79,8 @@ pub struct NodeCanvas<'a> {
     /// MIDI-learned knobs and the knob waiting for a controller.
     pub learned: Vec<(NodeId, u16)>,
     pub learning: Option<(NodeId, u16)>,
+    /// Inner knobs driven by a macro of the open container.
+    pub macro_marks: Vec<((NodeId, u16), u8)>,
 }
 
 #[derive(Debug, Default)]
@@ -634,9 +636,13 @@ fn draw_node(
             cv.graph.cables_into(InPort { node: id, target: InTarget::Param(i as u16) }).next().is_some();
         let active = matches!(state.drag, Drag::Knob { node, param, .. } if node == id && param == i as u16)
             || state.hover == Some(Hit::Knob(id, i as u16));
-        draw_knob(f, *center, pdesc, value, cat, modulated, active);
+        let label = synthlabz_engine::macros::macro_name(node, i).unwrap_or(pdesc.name);
+        draw_knob(f, *center, pdesc, label, value, cat, modulated, active);
         let key = (id, i as u16);
         draw_midi_mark(f, *center, cv.learned.contains(&key), cv.learning == Some(key));
+        if let Some((_, m)) = cv.macro_marks.iter().find(|(k, _)| *k == key) {
+            draw_macro_mark(f, *center, *m);
+        }
     }
     let _ = &l as &NodeLayout;
 }
@@ -655,6 +661,25 @@ fn draw_midi_mark(f: &mut Frame, c: Point, learned: bool, learning: bool) {
         f.fill(&Path::circle(p, 4.5), MIDI);
         f.fill(&Path::circle(p, 1.8), BG0);
     }
+}
+
+/// Knob captions fit the knob spacing; longer (user) names get an ellipsis.
+fn short_label(label: &str) -> String {
+    const MAX: usize = 9;
+    match label.chars().count() > MAX {
+        true => label.chars().take(MAX - 1).chain(std::iter::once('…')).collect(),
+        false => label.to_string(),
+    }
+}
+
+/// "M2"-style tag on knobs driven by a container macro.
+fn draw_macro_mark(f: &mut Frame, c: Point, index: u8) {
+    let p = Point::new(c.x + KNOB_R - 2.0, c.y + KNOB_R - 3.0);
+    f.fill(
+        &Path::rounded_rectangle(Point::new(p.x - 9.0, p.y - 6.0), Size::new(18.0, 12.0), 3.0.into()),
+        ACCENT,
+    );
+    f.fill_text(Text { align_x: Alignment::Center, ..text(format!("M{}", index + 1), p, 9.0, TEXT) });
 }
 
 fn draw_port(f: &mut Frame, pt: Point, ty: SignalType, connected: bool, hovered: bool) {
@@ -685,10 +710,12 @@ fn arc(center: Point, radius: f32, from: f32, to: f32) -> Path {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_knob(
     f: &mut Frame,
     c: Point,
     desc: &ParamDesc,
+    label: &str,
     value: f32,
     tint: Color,
     modulated: bool,
@@ -719,7 +746,7 @@ fn draw_knob(
     let label_y = c.y + KNOB_R + 9.0;
     f.fill_text(Text {
         align_x: Alignment::Center,
-        ..text(desc.name, Point::new(c.x, label_y), 10.0, TEXT_DIM)
+        ..text(short_label(label), Point::new(c.x, label_y), 10.0, TEXT_DIM)
     });
     let v = desc.format(value);
     let color = if active { TEXT } else { TEXT_FAINT };
@@ -977,6 +1004,7 @@ mod tests {
             viewport: SIZE,
             learned: Vec::new(),
             learning: None,
+            macro_marks: Vec::new(),
         };
         let element: iced::Element<'_, CanvasMsg> =
             iced::widget::canvas(program).width(iced::Fill).height(iced::Fill).into();
@@ -1033,6 +1061,12 @@ mod tests {
         let msgs = run(&g, &BTreeSet::new(), None, vec![moved(in_pt), press(), moved(empty), release()]);
         assert!(msgs.iter().any(|m| matches!(m, CanvasMsg::Disconnect(_))), "{msgs:?}");
         let _ = out_pt;
+    }
+
+    #[test]
+    fn long_knob_labels_are_shortened() {
+        assert_eq!(short_label("cutoff"), "cutoff");
+        assert_eq!(short_label("Ressonância"), "Ressonân…");
     }
 
     #[test]

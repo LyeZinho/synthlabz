@@ -9,6 +9,7 @@ use crate::MIXER_CHANNELS;
 use crate::compiler::{self, CompileError, Compiled};
 use crate::engine::{Command, EngineHandle, MixerParam, MixerTarget, instantiate};
 use crate::graph::{Cable, Graph, GraphError, InPort, Node, NodeId, OutPort};
+use crate::macros::{self, MACROS};
 use crate::midimap::{self, MAX_BINDINGS, MidiBinding, MidiSource, ParamRef};
 use crate::nodes::container::{BuildError, PARAM_VOICES, VoiceMonitor};
 use crate::nodes::{self, OUTPUT_KIND};
@@ -115,6 +116,55 @@ impl Session {
         }
     }
 
+    // ---- container macros --------------------------------------------------
+
+    /// Assigns inner `inner.param` of top-level container `container` to macro
+    /// `index` (`None` = unassign). One undo step.
+    pub fn assign_macro(
+        &mut self,
+        container: NodeId,
+        index: Option<usize>,
+        inner: NodeId,
+        param: u16,
+    ) -> Result<(), SessionError> {
+        self.edit_at(&[], |g| {
+            let node = g.nodes.get_mut(&container).filter(|n| n.is_container());
+            let node = node.ok_or(GraphError::NoSuchNode(container))?;
+            let target = node.subgraph.as_deref().and_then(|s| s.nodes.get(&inner));
+            if !target.is_some_and(|n| midimap::learnable(n, param as usize)) {
+                return Err(GraphError::Invalid("este parâmetro não pode ser ligado a uma macro".into()));
+            }
+            macros::assign(node, index, inner, param);
+            macros::mirror(node);
+            Ok(())
+        })
+    }
+
+    fn container_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        self.graph.nodes.get_mut(&id).filter(|n| n.is_container())
+    }
+
+    /// Renames macro `index` (display only; empty = default name).
+    pub fn set_macro_name(&mut self, container: NodeId, index: usize, name: &str) {
+        let Some(node) = self.container_mut(container).filter(|_| index < MACROS) else { return };
+        if node.macros.len() <= index {
+            node.macros.resize(index + 1, Default::default());
+        }
+        node.macros[index].name = name.to_string();
+    }
+
+    /// Sets the normalised range of target `target` of macro `index`. Swapped
+    /// into the running container without rebuilding it.
+    pub fn set_macro_range(&mut self, container: NodeId, index: usize, target: usize, lo: f32, hi: f32) {
+        let Some(node) = self.container_mut(container) else { return };
+        let Some(t) = node.macros.get_mut(index).and_then(|m| m.targets.get_mut(target)) else { return };
+        (t.lo, t.hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+        macros::mirror(node);
+        let table = macros::compile(node);
+        self.queue(Command::SetMacros { slot: container.0, table });
+        self.tick();
+    }
+
     // ---- MIDI Learn --------------------------------------------------------
 
     pub fn midi_bindings(&self) -> &[MidiBinding] {
@@ -163,6 +213,9 @@ impl Session {
             let Some((_, desc)) = midimap::resolve(&self.graph, &b.target) else { continue };
             let Some(g) = self.graph.scope_mut(&b.target.path) else { continue };
             changed |= g.set_param(b.target.node, b.target.param as usize, desc.from_norm(norm)).is_ok();
+            if let Some(n) = g.nodes.get_mut(&b.target.node).filter(|n| n.is_container()) {
+                macros::mirror(n);
+            }
         }
         changed
     }
@@ -343,6 +396,9 @@ impl Session {
                 Some(old) if !node.is_container() => param_diffs(id.0, old, node, &mut cmds),
                 Some(old) if !container_restructured(old, node) => {
                     param_diffs(id.0, old, node, &mut cmds);
+                    if old.macros != node.macros {
+                        cmds.push(Command::SetMacros { slot: id.0, table: macros::compile(node) });
+                    }
                     let (Some(a), Some(b)) = (old.subgraph.as_deref(), node.subgraph.as_deref()) else {
                         continue;
                     };
@@ -392,9 +448,18 @@ impl Session {
         &mut self,
         f: impl FnOnce(&mut Graph) -> Result<T, GraphError>,
     ) -> Result<T, SessionError> {
+        let scope = self.scope.clone();
+        self.edit_at(&scope, f)
+    }
+
+    /// Like [`edit`](Self::edit) on the graph at `path` (one undo step).
+    pub fn edit_at<T>(
+        &mut self,
+        path: &[NodeId],
+        f: impl FnOnce(&mut Graph) -> Result<T, GraphError>,
+    ) -> Result<T, SessionError> {
         let mut next = self.graph.clone();
-        let scoped =
-            next.scope_mut(&self.scope).ok_or(GraphError::Invalid("scope no longer exists".into()))?;
+        let scoped = next.scope_mut(path).ok_or(GraphError::Invalid("scope no longer exists".into()))?;
         let out = f(scoped)?;
         let prev = self.graph.clone();
         self.commit(next)?;
@@ -469,6 +534,7 @@ impl Session {
                     n.params = src.params.clone();
                     n.label = src.label.clone();
                     n.subgraph = src.subgraph.clone();
+                    n.macros = src.macros.clone();
                 }
                 map.insert(*id, new);
             }
@@ -529,6 +595,9 @@ impl Session {
         let is_output = node.is_some_and(|n| n.kind == OUTPUT_KIND);
         let restructure = node.is_some_and(|n| n.is_container() && param == PARAM_VOICES);
         let v = self.graph.set_param(id, param, value)?;
+        if let Some(n) = self.graph.nodes.get_mut(&id).filter(|n| n.is_container() && param < MACROS) {
+            macros::mirror(n);
+        }
         if restructure {
             let node = self.graph.nodes[&id].clone();
             let monitor = Arc::new(VoiceMonitor::default());
