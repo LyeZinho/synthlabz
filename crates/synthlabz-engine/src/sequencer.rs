@@ -7,7 +7,9 @@
 //! fixed-size [`SeqRuntime`] turns it into sample-accurate events per chunk.
 
 use crate::event::{MidiEvent, TimedEvent};
-use crate::song::{Clip, MAX_TRACKS, PPQ, Pattern, Song, Tick, swing_tick};
+use crate::graph::Graph;
+use crate::midimap;
+use crate::song::{Clip, Curve, MAX_TRACKS, PPQ, Pattern, Song, Tick, swing_tick};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RtNote {
@@ -17,9 +19,49 @@ pub struct RtNote {
     pub(crate) velocity: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RtPoint {
+    beat: f64,
+    /// Normalised 0..1.
+    value: f32,
+    curve: Curve,
+}
+
+/// An automation lane resolved to an engine slot.
+#[derive(Debug)]
+pub struct RtLane {
+    target: midimap::RtTarget,
+    points: Box<[RtPoint]>,
+    /// Last value sent (NaN = nothing sent yet, so the next evaluation applies).
+    last: f32,
+}
+
+/// Smallest normalised change worth sending to the engine.
+const LANE_EPSILON: f32 = 1e-4;
+/// Upper bound on lanes in a snapshot (the model allows `MAX_LANES` per track).
+const MAX_RT_LANES: usize = 256;
+
+/// Value of a lane at `beat`: the first/last value outside the points, the
+/// left point's curve between two.
+fn eval_lane(points: &[RtPoint], beat: f64) -> Option<f32> {
+    let i = points.partition_point(|p| p.beat <= beat);
+    let (Some(a), b) = (i.checked_sub(1).map(|i| points[i]), points.get(i)) else {
+        return points.first().map(|p| p.value);
+    };
+    let Some(b) = b else { return Some(a.value) };
+    let t = ((beat - a.beat) / (b.beat - a.beat)) as f32;
+    let shaped = match a.curve {
+        Curve::Linear => t,
+        Curve::Hold => 0.0,
+        Curve::Smooth => t * t * (3.0 - 2.0 * t),
+    };
+    Some(a.value + (b.value - a.value) * shaped)
+}
+
 /// Immutable, flattened song for the audio thread.
 #[derive(Debug, Default)]
 pub struct SongSnapshot {
+    pub(crate) lanes: Box<[RtLane]>,
     /// Notes per track slot, sorted by start (beats).
     pub(crate) tracks: [Box<[RtNote]>; MAX_TRACKS],
     pub(crate) end_beat: f64,
@@ -66,7 +108,7 @@ fn clip_notes<'a>(clip: &'a Clip, pattern: &'a Pattern) -> impl Iterator<Item = 
 }
 
 /// Compiles the song for playback. UI thread only.
-pub fn compile_song(song: &Song) -> SongSnapshot {
+pub fn compile_song(song: &Song, graph: &Graph) -> SongSnapshot {
     let soloing = song.tracks.iter().any(|t| t.solo);
     let mut snap = SongSnapshot { end_beat: beats(song.end()), ..Default::default() };
     for track in song.tracks.iter().filter(|t| !t.mute && (t.solo || !soloing)) {
@@ -81,6 +123,19 @@ pub fn compile_song(song: &Song) -> SongSnapshot {
             *slot = notes.into_boxed_slice();
         }
     }
+    snap.lanes = song
+        .tracks
+        .iter()
+        .flat_map(|t| &t.automation)
+        .filter(|l| l.enabled && !l.points.is_empty())
+        .filter_map(|l| {
+            let target = midimap::rt_target(graph, &l.target)?;
+            let points =
+                l.points.iter().map(|p| RtPoint { beat: beats(p.tick), value: p.value, curve: p.curve });
+            Some(RtLane { target, points: points.collect(), last: f32::NAN })
+        })
+        .take(MAX_RT_LANES)
+        .collect();
     snap
 }
 
@@ -132,9 +187,25 @@ impl SeqRuntime {
     /// Moves the cursor: the next note of each track is the first starting at
     /// or after `beat` (binary search).
     pub(crate) fn seek(&mut self, beat: f64) {
-        let Some(song) = self.song.as_deref() else { return };
+        let Some(song) = self.song.as_deref_mut() else { return };
+        // A jump re-applies every lane at the next chunk.
+        song.lanes.iter_mut().for_each(|l| l.last = f32::NAN);
         for (next, notes) in self.next.iter_mut().zip(&song.tracks) {
             *next = notes.partition_point(|n| n.start < beat);
+        }
+    }
+
+    /// Applies the lanes' values at `beat` to the patch (once per chunk). Only
+    /// changes are sent; the parameter smoothing hides the block-rate steps.
+    pub(crate) fn automate(&mut self, beat: f64, nodes: &mut [Option<Box<crate::engine::NodeInstance>>]) {
+        let Some(song) = self.song.as_deref_mut() else { return };
+        for lane in song.lanes.iter_mut() {
+            let Some(v) = eval_lane(&lane.points, beat) else { continue };
+            if lane.last.is_nan() || (v - lane.last).abs() > LANE_EPSILON {
+                lane.last = v;
+                let t = lane.target;
+                crate::engine::apply_target(nodes, t.slot, t.inner, t.param, t.desc.from_norm(v));
+            }
         }
     }
 
@@ -221,7 +292,8 @@ impl SeqRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::song::{Grid, Note, Outcome, SongEdit};
+    use crate::midimap::ParamRef;
+    use crate::song::{AutoPoint, Grid, Note, Outcome, SongEdit};
 
     const Q: Tick = PPQ as Tick;
 
@@ -254,11 +326,11 @@ mod tests {
     fn clips_loop_trim_and_cut_their_pattern() {
         let notes = [n(0, 60, Q), n(3 * Q, 64, 2 * Q)];
         // 2.5 repeats of a 4-beat pattern starting at beat 8.
-        let snap = compile_song(&song(&notes, clip(8 * Q, 10 * Q, 0)));
+        let snap = compile_song(&song(&notes, clip(8 * Q, 10 * Q, 0)), &Graph::new());
         assert_eq!(starts(&snap), vec![(8.0, 60), (11.0, 64), (12.0, 60), (15.0, 64), (16.0, 60)]);
         assert_eq!(snap.tracks[0][1].end, 13.0);
         // Left trim by 2 beats: the first note is skipped.
-        let snap = compile_song(&song(&notes, clip(0, 4 * Q, 2 * Q)));
+        let snap = compile_song(&song(&notes, clip(0, 4 * Q, 2 * Q)), &Graph::new());
         assert_eq!(starts(&snap), vec![(1.0, 64), (2.0, 60)]);
         assert_eq!(snap.tracks[0][0].end, 3.0, "a 2-beat note from beat 1");
         assert_eq!(snap.end_beat, 4.0);
@@ -269,16 +341,16 @@ mod tests {
         let mut s = song(&[n(Q / 4, 60, 10)], clip(0, 4 * Q, 0));
         let p = s.patterns[0].id;
         s.apply(SongEdit::SetSwing { pattern: p, swing: 1.0, grid: Grid::Sixteenth }).unwrap();
-        let snap = compile_song(&s);
+        let snap = compile_song(&s, &Graph::new());
         assert!((snap.tracks[0][0].start - (0.25 + 0.25 / 3.0)).abs() < 1e-3, "odd 16th delayed");
         let t = s.tracks[0].id;
         s.apply(SongEdit::SetTrackFlags { track: t, mute: true, solo: false, armed: false }).unwrap();
-        assert_eq!(compile_song(&s).note_count(), 0);
+        assert_eq!(compile_song(&s, &Graph::new()).note_count(), 0);
         s.apply(SongEdit::AddTrack { name: "b".into() }).unwrap();
         let b = s.tracks[1].id;
         s.apply(SongEdit::SetTrackFlags { track: t, mute: false, solo: false, armed: false }).unwrap();
         s.apply(SongEdit::SetTrackFlags { track: b, mute: false, solo: true, armed: false }).unwrap();
-        assert_eq!(compile_song(&s).note_count(), 0, "another track soloed silences this one");
+        assert_eq!(compile_song(&s, &Graph::new()).note_count(), 0, "another track soloed silences this one");
     }
 
     fn routes() -> Vec<Vec<TimedEvent>> {
@@ -299,7 +371,7 @@ mod tests {
     #[test]
     fn runtime_emits_sample_accurate_ons_and_offs_across_chunks() {
         // Note at beat 1.0 lasting half a beat. 1 beat = 100 frames here.
-        let snap = compile_song(&song(&[n(Q, 60, Q / 2)], clip(0, 4 * Q, 0)));
+        let snap = compile_song(&song(&[n(Q, 60, Q / 2)], clip(0, 4 * Q, 0)), &Graph::new());
         let mut rt = SeqRuntime::default();
         rt.swap(Box::new(snap), 0.0);
         let bpf = 0.01;
@@ -315,7 +387,7 @@ mod tests {
 
     #[test]
     fn short_notes_retriggers_and_release_all() {
-        let snap = compile_song(&song(&[n(0, 60, 5), n(Q / 2, 62, 4 * Q)], clip(0, 4 * Q, 0)));
+        let snap = compile_song(&song(&[n(0, 60, 5), n(Q / 2, 62, 4 * Q)], clip(0, 4 * Q, 0)), &Graph::new());
         let mut rt = SeqRuntime::default();
         rt.swap(Box::new(snap), 0.0);
         let mut r = routes();
@@ -334,7 +406,7 @@ mod tests {
 
     #[test]
     fn notes_at_or_past_the_limit_wait_for_the_next_lap() {
-        let snap = compile_song(&song(&[n(Q, 60, Q / 2)], clip(0, 4 * Q, 0)));
+        let snap = compile_song(&song(&[n(Q, 60, Q / 2)], clip(0, 4 * Q, 0)), &Graph::new());
         let mut rt = SeqRuntime::default();
         rt.swap(Box::new(snap), 0.0);
         let mut r = routes();
@@ -346,10 +418,55 @@ mod tests {
         assert_eq!(kinds(&r[1]).len(), 1, "without a limit it plays");
     }
 
+    fn lane_song(points: &[(Tick, f32, Curve)]) -> (Song, Graph) {
+        let mut g = Graph::new();
+        let vco = g.add_node("osc.vco", [0.0; 2]).unwrap();
+        let mut s = Song::default();
+        s.apply(SongEdit::AddTrack { name: "t".into() }).unwrap();
+        let t = s.tracks[0].id;
+        let target = ParamRef { path: vec![], node: vco, kind: "osc.vco".into(), param: 5 };
+        for &(tick, value, curve) in points {
+            let point = AutoPoint { tick, value, curve };
+            s.apply(SongEdit::AddPoint { track: t, target: target.clone(), point }).unwrap();
+        }
+        (s, g)
+    }
+
+    #[test]
+    fn lanes_interpolate_by_curve_and_hold_at_the_ends() {
+        let (s, g) =
+            lane_song(&[(Q, 0.0, Curve::Linear), (3 * Q, 1.0, Curve::Hold), (5 * Q, 0.0, Curve::Smooth)]);
+        let snap = compile_song(&s, &g);
+        let pts = &snap.lanes[0].points;
+        let at = |b: f64| eval_lane(pts, b).unwrap();
+        assert_eq!(at(0.0), 0.0, "before the first point: its value");
+        assert!((at(2.0) - 0.5).abs() < 1e-6, "linear midpoint");
+        assert_eq!(at(3.0), 1.0);
+        assert_eq!(at(4.0), 1.0, "hold keeps the left value until the next point");
+        assert_eq!(at(9.0), 0.0, "after the last point: its value");
+        let s_curve = |t: f32| t * t * (3.0 - 2.0 * t);
+        assert!((at(3.0) - 1.0).abs() < 1e-6 && (eval_lane(pts, 4.0).unwrap() - 1.0).abs() < 1e-6);
+        let (s2, g2) = lane_song(&[(0, 0.0, Curve::Smooth), (4 * Q, 1.0, Curve::Linear)]);
+        let p2 = &compile_song(&s2, &g2).lanes[0].points;
+        assert!((eval_lane(p2, 1.0).unwrap() - s_curve(0.25)).abs() < 1e-6);
+        assert!(eval_lane(&[], 1.0).is_none());
+    }
+
+    #[test]
+    fn stale_disabled_and_unresolvable_lanes_are_left_out() {
+        let (mut s, g) = lane_song(&[(0, 0.5, Curve::Linear)]);
+        assert_eq!(compile_song(&s, &g).lanes.len(), 1);
+        s.tracks[0].automation[0].enabled = false;
+        assert!(compile_song(&s, &g).lanes.is_empty());
+        s.tracks[0].automation[0].enabled = true;
+        s.tracks[0].automation[0].target.kind = "fx.delay".into();
+        assert!(compile_song(&s, &g).lanes.is_empty(), "id now holds another kind");
+    }
+
     #[test]
     fn full_routes_drop_instead_of_allocating() {
         let notes: Vec<Note> = (0..40).map(|k| n(0, 40 + k, Q)).collect();
-        let snap = compile_song(&song(&notes, clip(0, 4 * Q, 0)));
+        let snap = compile_song(&song(&notes, clip(0, 4 * Q, 0)), &Graph::new());
         let mut rt = SeqRuntime::default();
         rt.swap(Box::new(snap), 0.0);
         let mut r: Vec<Vec<TimedEvent>> = (0..1 + MAX_TRACKS).map(|_| Vec::with_capacity(16)).collect();

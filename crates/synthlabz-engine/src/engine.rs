@@ -508,6 +508,7 @@ impl AudioEngine {
         }
         if self.playing {
             let bpf = self.bpm as f64 / 60.0 / self.sr as f64;
+            self.seq.automate(self.beat + bpf * frames as f64 / 2.0, &mut self.nodes);
             let limit = self.loop_region.map_or(f64::INFINITY, |(_, end)| end);
             dropped += self.seq.render(self.beat, bpf, frames, limit, &mut self.routes);
         }
@@ -518,20 +519,14 @@ impl AudioEngine {
 
     /// MIDI Learn: drives bound parameters from this callback's controller events.
     fn apply_bindings(&mut self) {
-        use crate::midimap::{MidiSource, NO_INNER};
+        use crate::midimap::MidiSource;
         if self.bindings.is_empty() {
             return;
         }
         for e in &self.events {
             let Some((source, norm)) = MidiSource::of(&e.event) else { continue };
             for b in self.bindings.iter().filter(|b| b.source == source) {
-                let value = b.desc.from_norm(norm);
-                let Some(Some(n)) = self.nodes.get_mut(b.slot as usize) else { continue };
-                if b.inner == NO_INNER {
-                    n.set_param(b.param as usize, value);
-                } else {
-                    n.processor.set_inner_param(b.inner, b.param, value);
-                }
+                apply_target(&mut self.nodes, b.slot, b.inner, b.param, b.desc.from_norm(norm));
             }
         }
     }
@@ -848,6 +843,22 @@ impl Pool {
 }
 
 /// Executes every step of `plan` for one chunk.
+/// Sets a parameter by engine slot: a top-level node, or an inner node of a
+/// container when `inner != NO_INNER`. Shared by MIDI Learn and automation.
+pub(crate) fn apply_target(
+    nodes: &mut [Option<Box<NodeInstance>>],
+    slot: u32,
+    inner: u32,
+    param: u16,
+    value: f32,
+) {
+    let Some(Some(n)) = nodes.get_mut(slot as usize) else { return };
+    match inner {
+        crate::midimap::NO_INNER => n.set_param(param as usize, value),
+        _ => n.processor.set_inner_param(inner, param, value),
+    }
+}
+
 /// Events of the streams in `mask`: none, one stream as is (the common case,
 /// no copy), or several merged into `merge` in offset order (stable insertion,
 /// bounded by its capacity — no allocation).
