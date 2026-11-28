@@ -594,3 +594,11 @@ começar em paralelo a partir do 2, se for preciso, mas o empilhamento linear é
 5. **Limites e resolução:** `MAX_TRACKS = 16`, `MAX_LANES = 64`, `PPQ = 960` estão bem? E a aplicação
    da automação por chunk de ≤512 frames chega, ou quer-se sub-bloco de 64 frames para modulações
    rápidas?
+
+## Decisões tomadas (2026-11-28)
+
+1. Encaminhamento: node `seq.track` ("Track In"), um por track, ligado por cabo ao instrumento.
+2. Arranjo: padrões + timeline linear; o clip launcher fica para uma fase posterior.
+3. Stop: parâmetros automatizados mantêm o último valor tocado.
+4. Gravação: "quantizar ao gravar" desligado por omissão (grava o tempo exato).
+5. Limites: 16 tracks, 64 lanes, PPQ 960, automação aplicada ao bloco de áudio — mantidos.
