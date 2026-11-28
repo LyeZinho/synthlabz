@@ -23,6 +23,7 @@ pub mod graph;
 pub mod nodes;
 pub mod param;
 pub mod plan;
+pub mod presets;
 pub mod processor;
 pub mod session;
 pub mod telemetry;

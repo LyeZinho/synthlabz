@@ -18,7 +18,8 @@ thiserror = "2"
 cpal = "0.18"
 midir = "0.11"
 assert_no_alloc = "1.1"
-iced = { version = "0.14", features = ["canvas", "wgpu", "tokio"] }
+iced = { version = "0.14", features = ["canvas", "tokio"] }
+rfd = "0.18"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

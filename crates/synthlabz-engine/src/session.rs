@@ -222,8 +222,12 @@ impl Session {
         Ok(())
     }
 
-    /// Applies a structural edit with undo support.
-    fn edit<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T, GraphError>) -> Result<T, SessionError> {
+    /// Applies an arbitrary structural edit (one undo step). The closure works
+    /// on a copy; nothing changes if it fails.
+    pub fn edit<T>(
+        &mut self,
+        f: impl FnOnce(&mut Graph) -> Result<T, GraphError>,
+    ) -> Result<T, SessionError> {
         let mut next = self.graph.clone();
         let out = f(&mut next)?;
         let prev = self.graph.clone();
@@ -238,6 +242,11 @@ impl Session {
 
     pub fn add_node(&mut self, kind: &str, pos: [f32; 2]) -> Result<NodeId, SessionError> {
         self.edit(|g| g.add_node(kind, pos))
+    }
+
+    /// Inserts a patch fragment (preset, clipboard, sub-patch) offset by `delta`.
+    pub fn insert_graph(&mut self, fragment: &Graph, delta: [f32; 2]) -> Result<Vec<NodeId>, SessionError> {
+        self.edit(|g| g.merge(fragment, delta))
     }
 
     pub fn remove_node(&mut self, id: NodeId) -> Result<(), SessionError> {

@@ -167,6 +167,37 @@ impl Graph {
         Ok(v)
     }
 
+    /// Copies every node and cable of `other` into this graph, offset by `delta`.
+    /// Returns the new ids in `other`'s id order.
+    pub fn merge(&mut self, other: &Graph, delta: [f32; 2]) -> Result<Vec<NodeId>, GraphError> {
+        let mut map = BTreeMap::new();
+        for (id, node) in &other.nodes {
+            let new = self.add_node(&node.kind, [node.pos[0] + delta[0], node.pos[1] + delta[1]])?;
+            let n = self.nodes.get_mut(&new).expect("just added");
+            n.params.clone_from(&node.params);
+            n.label.clone_from(&node.label);
+            map.insert(*id, new);
+        }
+        for c in &other.cables {
+            if let (Some(&from), Some(&to)) = (map.get(&c.from.node), map.get(&c.to.node)) {
+                self.connect(
+                    OutPort { node: from, port: c.from.port },
+                    InPort { node: to, target: c.to.target },
+                )?;
+            }
+        }
+        Ok(map.into_values().collect())
+    }
+
+    /// Bounding box of all nodes' positions (min, max), if any.
+    pub fn bounds(&self) -> Option<([f32; 2], [f32; 2])> {
+        let mut it = self.nodes.values().map(|n| n.pos);
+        let first = it.next()?;
+        Some(it.fold((first, first), |(lo, hi), p| {
+            ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
+        }))
+    }
+
     pub fn cables_into(&self, to: InPort) -> impl Iterator<Item = &Cable> {
         self.cables.iter().filter(move |c| c.to == to)
     }
@@ -244,6 +275,24 @@ mod tests {
         let flt = g.add_node("flt.svf", [0.0; 2]).unwrap();
         let v = g.set_param(flt, 1, 1e9).unwrap();
         assert_eq!(v, g.descriptor(flt).unwrap().params[1].max);
+    }
+
+    #[test]
+    fn merge_remaps_ids_and_keeps_internal_cables() {
+        let mut frag = Graph::new();
+        let a = frag.add_node("osc.vco", [0.0, 0.0]).unwrap();
+        let b = frag.add_node("flt.svf", [100.0, 0.0]).unwrap();
+        frag.set_param(b, 1, 500.0).unwrap();
+        frag.connect(out(a, 0), inp(b, 0)).unwrap();
+
+        let mut g = Graph::new();
+        g.add_node("mod.lfo", [0.0; 2]).unwrap();
+        let ids = g.merge(&frag, [10.0, 20.0]).unwrap();
+        assert_eq!(ids, vec![NodeId(1), NodeId(2)]);
+        assert_eq!(g.nodes[&NodeId(2)].pos, [110.0, 20.0]);
+        assert_eq!(g.nodes[&NodeId(2)].params[1], 500.0);
+        assert_eq!(g.cables, vec![Cable { from: out(NodeId(1), 0), to: inp(NodeId(2), 0) }]);
+        assert_eq!(g.bounds(), Some(([0.0, 0.0], [110.0, 20.0])));
     }
 
     #[test]

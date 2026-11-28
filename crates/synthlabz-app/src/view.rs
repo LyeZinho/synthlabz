@@ -1,0 +1,105 @@
+//! Root layout: top bar + dockable pane grid + toast overlay.
+
+use crate::app::{App, Message, PaneKind};
+use crate::canvas::NodeCanvas;
+use crate::style::*;
+use iced::widget::{button, canvas, column, container, pane_grid, row, space, stack, text};
+use iced::{Alignment, Element, Fill};
+
+fn pane_body(app: &App, kind: PaneKind) -> Element<'_, Message> {
+    match kind {
+        PaneKind::Library => crate::drawer::view(app),
+        PaneKind::Canvas => {
+            let program = NodeCanvas {
+                graph: app.session.graph(),
+                camera: app.camera,
+                selection: &app.selection,
+                selected_cable: app.selected_cable,
+                feedback: app.session.feedback_cables(),
+                meters: &app.meters.channels,
+                library_drag: app.library_drag,
+                viewport: app.viewport,
+            };
+            let c: Element<'_, crate::canvas::CanvasMsg> = canvas(program).width(Fill).height(Fill).into();
+            container(c.map(Message::Canvas)).padding(1).into()
+        }
+        PaneKind::Inspector => crate::inspector::view(app),
+        PaneKind::Mixer => crate::mixer::view(app.session.graph(), app.session.mix(), &app.meters),
+        PaneKind::Keyboard => crate::keyboard::view(&app.keyboard, &app.midi_ports),
+    }
+}
+
+fn title_extra(app: &App, kind: PaneKind) -> Element<'_, Message> {
+    match kind {
+        PaneKind::Canvas => row![
+            text(format!(
+                "{} nodes · {} cabos",
+                app.session.graph().nodes.len(),
+                app.session.graph().cables.len()
+            ))
+            .size(11)
+            .color(TEXT_FAINT),
+            button(text("Enquadrar").size(11)).padding([2, 8]).style(ghost).on_press(Message::FitView),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        _ => space::horizontal().width(0).into(),
+    }
+}
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let grid = pane_grid::PaneGrid::new(&app.panes, |pane, kind, maximized| {
+        let focused = app.focus == Some(pane);
+        let toggle_max = if maximized {
+            button(text("⤡").size(12)).padding([1, 7]).style(ghost).on_press(Message::PaneRestore)
+        } else {
+            button(text("⤢").size(12)).padding([1, 7]).style(ghost).on_press(Message::PaneMaximize(pane))
+        };
+        let title = row![
+            text("⋮⋮").size(11).color(TEXT_FAINT),
+            text(kind.title()).size(12).color(if focused { TEXT } else { TEXT_DIM }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let bar = pane_grid::TitleBar::new(title)
+            .controls(pane_grid::Controls::new(row![title_extra(app, *kind), toggle_max].spacing(6)))
+            .always_show_controls()
+            .padding([5, 10])
+            .style(title_bar);
+        pane_grid::Content::new(pane_body(app, *kind)).title_bar(bar).style(if focused {
+            crate::style::pane_focused
+        } else {
+            crate::style::pane
+        })
+    })
+    .width(Fill)
+    .height(Fill)
+    .spacing(6)
+    .on_click(Message::PaneClicked)
+    .on_drag(Message::PaneDragged)
+    .on_resize(8, Message::PaneResized)
+    .style(crate::style::grid_style);
+
+    let main = column![crate::transport::view(app), container(grid).padding(6).width(Fill).height(Fill)];
+
+    let mut toasts = column![].spacing(8).align_x(Alignment::End);
+    for t in &app.toasts {
+        toasts = toasts.push(
+            container(
+                row![
+                    text(if t.error { "⚠" } else { "✓" }).color(if t.error { WARN } else { OK }),
+                    text(&t.text).size(13)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 14])
+            .max_width(460)
+            .style(toast),
+        );
+    }
+    let overlay = container(toasts).width(Fill).height(Fill).padding(20).align_right(Fill).align_bottom(Fill);
+
+    container(stack![main, overlay]).style(app_bg).width(Fill).height(Fill).into()
+}
