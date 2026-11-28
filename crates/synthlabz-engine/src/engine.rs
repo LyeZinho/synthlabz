@@ -33,19 +33,71 @@ pub struct NodeInstance {
 
 impl NodeInstance {
     pub fn new(desc: &NodeDescriptor, values: &[f32], sample_rate: f32) -> Self {
+        Self::with_processor(desc, values, sample_rate, (desc.factory)(sample_rate))
+    }
+
+    /// Wraps an already built processor (containers).
+    pub fn with_processor(
+        desc: &NodeDescriptor,
+        values: &[f32],
+        sample_rate: f32,
+        processor: Box<dyn Processor>,
+    ) -> Self {
         let filler = crate::types::ParamDesc::linear("", 0.0, 1.0, 0.0, "");
         let params = std::array::from_fn(|i| match desc.params.get(i) {
             Some(d) => ParamState::new(*d, values.get(i).copied().unwrap_or(d.default), sample_rate),
             None => ParamState::new(filler, 0.0, sample_rate),
         });
         Self {
-            processor: (desc.factory)(sample_rate),
+            processor,
             params,
             n_inputs: desc.inputs.len(),
             n_outputs: desc.outputs.len(),
             n_params: desc.params.len(),
         }
     }
+}
+
+impl NodeInstance {
+    pub(crate) fn set_param(&mut self, param: usize, value: f32) {
+        if param < self.n_params {
+            self.params[param].set(value);
+        }
+    }
+
+    /// Sets a parameter without smoothing (the node is not producing sound).
+    pub(crate) fn set_param_now(&mut self, param: usize, value: f32) {
+        if param < self.n_params {
+            self.params[param].set(value);
+            self.params[param].current = self.params[param].target;
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.processor.reset();
+    }
+}
+
+/// Instantiates the processor for `node`, including containers (whose inner
+/// graph is compiled here). `monitor` receives live voice activity.
+pub fn instantiate(
+    node: &crate::graph::Node,
+    sample_rate: f32,
+    monitor: Option<Arc<crate::nodes::container::VoiceMonitor>>,
+) -> Result<NodeInstance, crate::nodes::container::BuildError> {
+    use crate::nodes::container::{BuildError, Container, PARAM_VOICES};
+    let desc = node.descriptor().ok_or(BuildError::Compile(crate::compiler::CompileError::UnknownKind(
+        crate::graph::NodeId(u32::MAX),
+    )))?;
+    if node.is_container() {
+        let empty = crate::graph::Graph::new();
+        let inner = node.subgraph.as_deref().unwrap_or(&empty);
+        let voices = node.params.get(PARAM_VOICES).copied().unwrap_or(1.0).round() as usize;
+        let macros = crate::macros::compile(node);
+        let c = Container::build(inner, voices, sample_rate, monitor.unwrap_or_default(), macros)?;
+        return Ok(NodeInstance::with_processor(desc, &node.params, sample_rate, Box::new(c)));
+    }
+    Ok(NodeInstance::new(desc, &node.params, sample_rate))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +131,21 @@ pub enum Command {
         param: u16,
         value: f32,
     },
+    /// Parameter of node `inner` inside the container in `slot`.
+    SetInnerParam {
+        slot: u32,
+        inner: u32,
+        param: u16,
+        value: f32,
+    },
     SwapPlan(Box<Plan>),
+    /// Replaces the macro table of the container in `slot`.
+    SetMacros {
+        slot: u32,
+        table: crate::macros::MacroTable,
+    },
+    /// Replaces the MIDI Learn table.
+    SetBindings(crate::midimap::BindingTable),
     SetPlaying(bool),
     SetBpm(f32),
     Locate(f64),
@@ -97,6 +163,8 @@ pub enum Command {
 pub enum Garbage {
     Node(#[allow(dead_code)] Box<NodeInstance>),
     Plan(#[allow(dead_code)] Box<Plan>),
+    Bindings(#[allow(dead_code)] crate::midimap::BindingTable),
+    Macros(#[allow(dead_code)] crate::macros::MacroTable),
 }
 
 /// Monotonic clock shared by event producers and the audio thread.
@@ -245,6 +313,7 @@ pub struct AudioEngine {
 
     nodes: Vec<Option<Box<NodeInstance>>>,
     plan: Option<Box<Plan>>,
+    bindings: crate::midimap::BindingTable,
     events: Vec<TimedEvent>,
     chunk_events: Vec<TimedEvent>,
     channel_bufs: Vec<f32>,
@@ -296,6 +365,7 @@ pub fn create(config: EngineConfig) -> (EngineHandle, AudioEngine) {
         clock,
         nodes: (0..MAX_NODES).map(|_| None).collect(),
         plan: None,
+        bindings: Box::new([]),
         events: Vec::with_capacity(MAX_EVENTS),
         chunk_events: Vec::with_capacity(MAX_EVENTS),
         channel_bufs: vec![0.0; MIXER_CHANNELS * 2 * MAX_BLOCK],
@@ -336,6 +406,7 @@ impl AudioEngine {
         self.drain_commands();
         let budget_ns = total as f64 * 1e9 / self.sr as f64;
         self.collect_events(now_ns, budget_ns as u64, total);
+        self.apply_bindings();
 
         let mut pos = 0;
         let mut ev_cursor = 0;
@@ -380,6 +451,26 @@ impl AudioEngine {
         }
     }
 
+    /// MIDI Learn: drives bound parameters from this callback's controller events.
+    fn apply_bindings(&mut self) {
+        use crate::midimap::{MidiSource, NO_INNER};
+        if self.bindings.is_empty() {
+            return;
+        }
+        for e in &self.events {
+            let Some((source, norm)) = MidiSource::of(&e.event) else { continue };
+            for b in self.bindings.iter().filter(|b| b.source == source) {
+                let value = b.desc.from_norm(norm);
+                let Some(Some(n)) = self.nodes.get_mut(b.slot as usize) else { continue };
+                if b.inner == NO_INNER {
+                    n.set_param(b.param as usize, value);
+                } else {
+                    n.processor.set_inner_param(b.inner, b.param, value);
+                }
+            }
+        }
+    }
+
     fn retire(&mut self, g: Garbage) {
         // `drain_commands` guarantees a free slot before taking a command that can
         // produce garbage, so this push cannot fail. If it ever did, leaking is the
@@ -410,6 +501,11 @@ impl AudioEngine {
                         self.retire(Garbage::Node(old));
                     }
                 }
+                Command::SetInnerParam { slot, inner, param, value } => {
+                    if let Some(Some(n)) = self.nodes.get_mut(slot as usize) {
+                        n.processor.set_inner_param(inner, param, value);
+                    }
+                }
                 Command::SetParam { slot, param, value } => {
                     if let Some(Some(n)) = self.nodes.get_mut(slot as usize)
                         && (param as usize) < n.n_params
@@ -422,6 +518,17 @@ impl AudioEngine {
                     if let Some(old) = self.plan.replace(plan) {
                         self.retire(Garbage::Plan(old));
                     }
+                }
+                Command::SetMacros { slot, table } => {
+                    let old = match self.nodes.get_mut(slot as usize) {
+                        Some(Some(n)) => n.processor.swap_macros(table),
+                        _ => table,
+                    };
+                    self.retire(Garbage::Macros(old));
+                }
+                Command::SetBindings(table) => {
+                    let old = std::mem::replace(&mut self.bindings, table);
+                    self.retire(Garbage::Bindings(old));
                 }
                 Command::SetPlaying(p) => {
                     if self.playing && !p {
@@ -661,7 +768,7 @@ impl Pool {
 }
 
 /// Executes every step of `plan` for one chunk.
-fn run_plan(
+pub(crate) fn run_plan(
     plan: &mut Plan,
     nodes: &mut [Option<Box<NodeInstance>>],
     events: &[TimedEvent],

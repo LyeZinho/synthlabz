@@ -23,6 +23,8 @@ use synthlabz_engine::{
 pub enum LibraryItem {
     Node(&'static str),
     Preset(&'static str),
+    /// Index into the user's saved sub-patch library.
+    User(usize),
 }
 
 impl LibraryItem {
@@ -30,6 +32,7 @@ impl LibraryItem {
         match self {
             LibraryItem::Node(id) => nodes::find(id).map(|d| d.name).unwrap_or(id),
             LibraryItem::Preset(id) => synthlabz_engine::presets::find(id).map(|p| p.name).unwrap_or(id),
+            LibraryItem::User(_) => "Sub-patch",
         }
     }
 }
@@ -38,19 +41,29 @@ impl LibraryItem {
 pub enum CanvasMsg {
     Camera(Camera),
     Viewport(Size),
-    Select { ids: Vec<NodeId>, additive: bool },
+    Select {
+        ids: Vec<NodeId>,
+        additive: bool,
+    },
     ClearSelection,
     SelectCable(Option<Cable>),
     BeginMove,
     MoveSelection(Vector),
     Connect(OutPort, InPort),
     Disconnect(Cable),
-    Rewire { old: Cable, to: InPort },
+    Rewire {
+        old: Cable,
+        to: InPort,
+    },
     BeginParam,
     Param(NodeId, u16, f32),
     ResetParam(NodeId, u16),
     Drop(LibraryItem, Point),
     Fit,
+    /// Double-click on a container: edit its inner patch.
+    Open(NodeId),
+    /// Right-click on a knob: MIDI Learn.
+    Learn(NodeId, u16),
 }
 
 /// Read-only view of the app state needed to draw and interact.
@@ -63,6 +76,11 @@ pub struct NodeCanvas<'a> {
     pub meters: &'a [[f32; 2]; MIXER_CHANNELS],
     pub library_drag: Option<LibraryItem>,
     pub viewport: Size,
+    /// MIDI-learned knobs and the knob waiting for a controller.
+    pub learned: Vec<(NodeId, u16)>,
+    pub learning: Option<(NodeId, u16)>,
+    /// Inner knobs driven by a macro of the open container.
+    pub macro_marks: Vec<((NodeId, u16), u8)>,
 }
 
 #[derive(Debug, Default)]
@@ -214,6 +232,9 @@ impl canvas::Program<CanvasMsg> for NodeCanvas<'_> {
                 let world = self.camera.to_world(p);
                 let hit = self.hit(world);
 
+                if let (mouse::Button::Right, Hit::Knob(n, k)) = (button, hit) {
+                    return Some(Action::publish(CanvasMsg::Learn(n, k)).and_capture());
+                }
                 if matches!(button, mouse::Button::Middle | mouse::Button::Right)
                     || (button == mouse::Button::Left && state.modifiers.alt())
                 {
@@ -232,6 +253,11 @@ impl canvas::Program<CanvasMsg> for NodeCanvas<'_> {
                     let msg = match hit {
                         Hit::Knob(n, p) => Some(CanvasMsg::ResetParam(n, p)),
                         Hit::Cable(c) => Some(CanvasMsg::Disconnect(c)),
+                        Hit::Header(n) | Hit::Body(n)
+                            if self.graph.nodes.get(&n).is_some_and(|x| x.is_container()) =>
+                        {
+                            Some(CanvasMsg::Open(n))
+                        }
                         Hit::None => Some(CanvasMsg::Fit),
                         _ => None,
                     };
@@ -515,6 +541,13 @@ fn text(content: impl Into<String>, position: Point, size: f32, color: Color) ->
     }
 }
 
+/// "POLY ×N" for poly containers, "SUB" for sub-patches.
+fn container_badge(node: &Node) -> Option<String> {
+    let voices = node.params.get(synthlabz_engine::nodes::container::PARAM_VOICES)?.round();
+    let badge = if voices > 1.0 { format!("POLY ×{voices}") } else { "SUB".into() };
+    node.is_container().then_some(badge)
+}
+
 fn draw_node(
     f: &mut Frame,
     cv: &NodeCanvas<'_>,
@@ -528,6 +561,20 @@ fn draw_node(
     let selected = cv.selection.contains(&id);
     let r = l.rect;
 
+    // Containers look like a stack of cards.
+    if node.is_container() {
+        for k in [2.0, 1.0] {
+            let o = 5.0 * k;
+            f.fill(
+                &Path::rounded_rectangle(Point::new(r.x + o, r.y - o), r.size(), 10.0.into()),
+                mix(BG2, cat, 0.08 * k),
+            );
+            f.stroke(
+                &Path::rounded_rectangle(Point::new(r.x + o, r.y - o), r.size(), 10.0.into()),
+                Stroke::default().with_color(with_alpha(cat, 0.35)).with_width(1.0),
+            );
+        }
+    }
     // Shadow + body.
     f.fill(
         &Path::rounded_rectangle(Point::new(r.x + 2.0, r.y + 6.0), r.size(), 10.0.into()),
@@ -549,7 +596,7 @@ fn draw_node(
     f.fill_text(Text {
         align_x: Alignment::Right,
         ..text(
-            format!("#{}", id.0),
+            container_badge(node).unwrap_or_else(|| format!("#{}", id.0)),
             Point::new(r.x + r.width - 10.0, r.y + HEADER_H / 2.0 - 1.0),
             10.5,
             TEXT_FAINT,
@@ -589,9 +636,50 @@ fn draw_node(
             cv.graph.cables_into(InPort { node: id, target: InTarget::Param(i as u16) }).next().is_some();
         let active = matches!(state.drag, Drag::Knob { node, param, .. } if node == id && param == i as u16)
             || state.hover == Some(Hit::Knob(id, i as u16));
-        draw_knob(f, *center, pdesc, value, cat, modulated, active);
+        let label = synthlabz_engine::macros::macro_name(node, i).unwrap_or(pdesc.name);
+        draw_knob(f, *center, pdesc, label, value, cat, modulated, active);
+        let key = (id, i as u16);
+        draw_midi_mark(f, *center, cv.learned.contains(&key), cv.learning == Some(key));
+        if let Some((_, m)) = cv.macro_marks.iter().find(|(k, _)| *k == key) {
+            draw_macro_mark(f, *center, *m);
+        }
     }
     let _ = &l as &NodeLayout;
+}
+
+/// MIDI badge on learned knobs; a MIDI-coloured ring while learning.
+fn draw_midi_mark(f: &mut Frame, c: Point, learned: bool, learning: bool) {
+    if learning {
+        f.stroke(&Path::circle(c, KNOB_R + 5.0), Stroke::default().with_color(MIDI).with_width(2.0));
+        f.fill_text(Text {
+            align_x: Alignment::Center,
+            ..text("MIDI?", Point::new(c.x, c.y - KNOB_R - 11.0), 10.0, MIDI)
+        });
+    }
+    if learned {
+        let p = Point::new(c.x - KNOB_R, c.y - KNOB_R + 2.0);
+        f.fill(&Path::circle(p, 4.5), MIDI);
+        f.fill(&Path::circle(p, 1.8), BG0);
+    }
+}
+
+/// Knob captions fit the knob spacing; longer (user) names get an ellipsis.
+fn short_label(label: &str) -> String {
+    const MAX: usize = 9;
+    match label.chars().count() > MAX {
+        true => label.chars().take(MAX - 1).chain(std::iter::once('…')).collect(),
+        false => label.to_string(),
+    }
+}
+
+/// "M2"-style tag on knobs driven by a container macro.
+fn draw_macro_mark(f: &mut Frame, c: Point, index: u8) {
+    let p = Point::new(c.x + KNOB_R - 2.0, c.y + KNOB_R - 3.0);
+    f.fill(
+        &Path::rounded_rectangle(Point::new(p.x - 9.0, p.y - 6.0), Size::new(18.0, 12.0), 3.0.into()),
+        ACCENT,
+    );
+    f.fill_text(Text { align_x: Alignment::Center, ..text(format!("M{}", index + 1), p, 9.0, TEXT) });
 }
 
 fn draw_port(f: &mut Frame, pt: Point, ty: SignalType, connected: bool, hovered: bool) {
@@ -622,10 +710,12 @@ fn arc(center: Point, radius: f32, from: f32, to: f32) -> Path {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_knob(
     f: &mut Frame,
     c: Point,
     desc: &ParamDesc,
+    label: &str,
     value: f32,
     tint: Color,
     modulated: bool,
@@ -656,7 +746,7 @@ fn draw_knob(
     let label_y = c.y + KNOB_R + 9.0;
     f.fill_text(Text {
         align_x: Alignment::Center,
-        ..text(desc.name, Point::new(c.x, label_y), 10.0, TEXT_DIM)
+        ..text(short_label(label), Point::new(c.x, label_y), 10.0, TEXT_DIM)
     });
     let v = desc.format(value);
     let color = if active { TEXT } else { TEXT_FAINT };
@@ -912,6 +1002,9 @@ mod tests {
             meters: &meters,
             library_drag: drag,
             viewport: SIZE,
+            learned: Vec::new(),
+            learning: None,
+            macro_marks: Vec::new(),
         };
         let element: iced::Element<'_, CanvasMsg> =
             iced::widget::canvas(program).width(iced::Fill).height(iced::Fill).into();
@@ -968,6 +1061,25 @@ mod tests {
         let msgs = run(&g, &BTreeSet::new(), None, vec![moved(in_pt), press(), moved(empty), release()]);
         assert!(msgs.iter().any(|m| matches!(m, CanvasMsg::Disconnect(_))), "{msgs:?}");
         let _ = out_pt;
+    }
+
+    #[test]
+    fn long_knob_labels_are_shortened() {
+        assert_eq!(short_label("cutoff"), "cutoff");
+        assert_eq!(short_label("Ressonância"), "Ressonân…");
+    }
+
+    #[test]
+    fn right_click_on_a_knob_starts_midi_learn_and_elsewhere_pans() {
+        let (g, osc, flt) = graph();
+        let (_, _, knob) = port_points(&g, osc, flt);
+        let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+        let msgs = run(&g, &BTreeSet::new(), None, vec![moved(knob), right.clone()]);
+        assert!(matches!(msgs.as_slice(), [CanvasMsg::Learn(n, 1)] if *n == flt), "{msgs:?}");
+        let empty = Point::new(400.0, 650.0);
+        let msgs =
+            run(&g, &BTreeSet::new(), None, vec![moved(empty), right, moved(Point::new(420.0, 660.0))]);
+        assert!(msgs.iter().any(|m| matches!(m, CanvasMsg::Camera(_))), "{msgs:?}");
     }
 
     #[test]

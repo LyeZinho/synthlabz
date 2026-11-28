@@ -3,6 +3,7 @@
 mod app;
 mod audio_host;
 mod canvas;
+mod config;
 mod drawer;
 mod inspector;
 mod keyboard;

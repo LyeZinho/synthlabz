@@ -51,4 +51,14 @@ pub trait Processor: Send {
 
     /// Clears internal state (voices, delay lines…). Called on panic / transport stop.
     fn reset(&mut self) {}
+
+    /// Containers: sets parameter `param` of inner node `inner` in every voice.
+    /// Must be real-time safe.
+    fn set_inner_param(&mut self, _inner: u32, _param: u16, _value: f32) {}
+
+    /// Containers: installs a new macro table and returns the previous one (to
+    /// be retired). Others hand the table straight back.
+    fn swap_macros(&mut self, table: crate::macros::MacroTable) -> crate::macros::MacroTable {
+        table
+    }
 }
