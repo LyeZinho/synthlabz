@@ -20,6 +20,8 @@ fn pane_body(app: &App, kind: PaneKind) -> Element<'_, Message> {
                 meters: &app.meters.channels,
                 library_drag: app.library_drag,
                 viewport: app.viewport,
+                learned: app.learned_in_scope(),
+                learning: app.learning_in_scope(),
             };
             let c: Element<'_, crate::canvas::CanvasMsg> = canvas(program).width(Fill).height(Fill).into();
             container(c.map(Message::Canvas)).padding(1).into()

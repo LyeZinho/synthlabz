@@ -9,6 +9,7 @@ use crate::MIXER_CHANNELS;
 use crate::compiler::{self, CompileError, Compiled};
 use crate::engine::{Command, EngineHandle, MixerParam, MixerTarget, instantiate};
 use crate::graph::{Cable, Graph, GraphError, InPort, Node, NodeId, OutPort};
+use crate::midimap::{self, MAX_BINDINGS, MidiBinding, MidiSource, ParamRef};
 use crate::nodes::container::{BuildError, PARAM_VOICES, VoiceMonitor};
 use crate::nodes::{self, OUTPUT_KIND};
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,7 @@ pub struct Session {
     /// Path of container ids the editor is currently inside (empty = top level).
     scope: Vec<NodeId>,
     monitors: HashMap<NodeId, Arc<VoiceMonitor>>,
+    bindings: Vec<MidiBinding>,
 }
 
 impl Session {
@@ -109,7 +111,66 @@ impl Session {
             playing: false,
             scope: Vec::new(),
             monitors: HashMap::new(),
+            bindings: Vec::new(),
         }
+    }
+
+    // ---- MIDI Learn --------------------------------------------------------
+
+    pub fn midi_bindings(&self) -> &[MidiBinding] {
+        &self.bindings
+    }
+
+    /// Replaces every binding (project load / new project).
+    pub fn set_midi_bindings(&mut self, bindings: Vec<MidiBinding>) {
+        self.bindings = bindings;
+        self.sync_bindings();
+        self.tick();
+    }
+
+    /// Binds `source` to `target`, replacing any previous source of `target`.
+    pub fn bind(&mut self, source: MidiSource, target: ParamRef) -> Result<(), SessionError> {
+        if midimap::resolve(&self.graph, &target).is_none() {
+            return Err(GraphError::Invalid("este parâmetro não pode ser controlado por MIDI".into()).into());
+        }
+        self.bindings.retain(|b| b.target != target);
+        if self.bindings.len() >= MAX_BINDINGS {
+            return Err(GraphError::Invalid(format!("máximo de {MAX_BINDINGS} mapeamentos MIDI")).into());
+        }
+        self.bindings.push(MidiBinding { source, target });
+        self.sync_bindings();
+        self.tick();
+        Ok(())
+    }
+
+    pub fn unbind(&mut self, target: &ParamRef) {
+        self.bindings.retain(|b| &b.target != target);
+        self.sync_bindings();
+        self.tick();
+    }
+
+    pub fn binding_for(&self, target: &ParamRef) -> Option<MidiSource> {
+        self.bindings.iter().find(|b| &b.target == target).map(|b| b.source)
+    }
+
+    /// Mirrors a controller event into the graph so learned knobs move on
+    /// screen. The audio thread already applied it; nothing is sent. Returns
+    /// whether any parameter changed.
+    pub fn mirror_midi(&mut self, event: &crate::event::MidiEvent) -> bool {
+        let Some((source, norm)) = MidiSource::of(event) else { return false };
+        let mut changed = false;
+        for b in self.bindings.iter().filter(|b| b.source == source) {
+            let Some((_, desc)) = midimap::resolve(&self.graph, &b.target) else { continue };
+            let Some(g) = self.graph.scope_mut(&b.target.path) else { continue };
+            changed |= g.set_param(b.target.node, b.target.param as usize, desc.from_norm(norm)).is_ok();
+        }
+        changed
+    }
+
+    /// Recompiles the binding table for the current graph and queues it.
+    fn sync_bindings(&mut self) {
+        let table = midimap::compile(&self.graph, &self.bindings);
+        self.queue(Command::SetBindings(table));
     }
 
     // ---- scope (editing inside containers) ---------------------------------
@@ -318,6 +379,9 @@ impl Session {
         self.queue(Command::SwapPlan(Box::new(compiled.plan)));
         self.graph = next;
         self.fix_scope();
+        if !self.bindings.is_empty() {
+            self.sync_bindings();
+        }
         self.tick();
         Ok(())
     }

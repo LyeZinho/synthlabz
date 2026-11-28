@@ -7,6 +7,7 @@
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use synthlabz_engine::engine::{self, AudioEngine, MixerParam, MixerTarget};
+use synthlabz_engine::midimap::{MidiSource, ParamRef};
 use synthlabz_engine::{EngineConfig, InPort, InTarget, InputEvent, MidiEvent, NodeId, OutPort, Session};
 
 #[global_allocator]
@@ -439,4 +440,82 @@ fn grouping_a_running_chain_keeps_it_audible() {
     assert!(before > 0.1 && after > 0.1, "before {before} after {after}");
     assert!(s.undo().unwrap());
     assert!(s.graph().nodes.contains_key(&osc));
+}
+
+fn cc(controller: u8, value: f32) -> MidiEvent {
+    MidiEvent::ControlChange { channel: 0, controller, value }
+}
+
+fn vco_ref(s: &Session, path: &[NodeId], node: NodeId, param: u16) -> ParamRef {
+    let kind = s.graph().scope(path).unwrap().nodes[&node].kind.clone();
+    ParamRef { path: path.to_vec(), node, kind, param }
+}
+
+#[test]
+fn learned_cc_drives_a_parameter_on_the_audio_thread() {
+    let (mut s, mut engine) = setup();
+    let vco = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(vco, 0), inp(o, 0)).unwrap();
+    let src = MidiSource::Cc { channel: 0, controller: 7 };
+    s.bind(src, vco_ref(&s, &[], vco, 5)).unwrap(); // VCO level
+    assert_eq!(s.binding_for(&vco_ref(&s, &[], vco, 5)), Some(src));
+    for i in 0..4 {
+        render(&mut engine, 256, i * 5_333_333);
+    }
+    assert!(peak(&render(&mut engine, 256, 30_000_000)) > 0.1);
+
+    // The CC reaches the engine without any UI involvement.
+    s.engine().take_midi_sender().unwrap().send(cc(7, 0.0));
+    for i in 0..10 {
+        render(&mut engine, 256, 40_000_000 + i * 5_333_333);
+    }
+    assert!(peak(&render(&mut engine, 256, 100_000_000)) < 1e-3, "CC 7 = 0 silenced the VCO");
+    // UI mirror moves the knob to the same value.
+    assert!(s.mirror_midi(&cc(7, 0.0)));
+    assert_eq!(s.graph().nodes[&vco].params[5], 0.0);
+    assert!(!s.mirror_midi(&cc(8, 0.5)), "unbound controller");
+}
+
+#[test]
+fn learned_cc_reaches_parameters_inside_containers() {
+    let (mut s, mut engine) = setup();
+    let poly = poly_patch(&mut s);
+    let vca = *s.graph().scope(&[poly]).unwrap().nodes.iter().find(|(_, n)| n.kind == "util.vca").unwrap().0;
+    let target = vco_ref(&s, &[poly], vca, 0);
+    s.bind(MidiSource::Cc { channel: 0, controller: 11 }, target.clone()).unwrap();
+    render(&mut engine, 256, 0);
+    s.engine().keyboard().send(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 1.0 });
+    for i in 0..6 {
+        render(&mut engine, 256, i * 5_333_333);
+    }
+    assert!(peak(&render(&mut engine, 256, 40_000_000)) > 0.01);
+    s.engine().keyboard().send(cc(11, 0.0));
+    for i in 0..10 {
+        render(&mut engine, 256, 50_000_000 + i * 5_333_333);
+    }
+    assert!(peak(&render(&mut engine, 256, 120_000_000)) < 1e-3);
+    s.mirror_midi(&cc(11, 0.0));
+    assert_eq!(s.graph().scope(&[poly]).unwrap().nodes[&vca].params[0], 0.0);
+}
+
+#[test]
+fn bindings_survive_edits_and_reject_unlearnable_targets() {
+    let (mut s, mut engine) = setup();
+    let vco = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    let src = MidiSource::Cc { channel: 0, controller: 1 };
+    assert!(s.bind(src, vco_ref(&s, &[], o, 0)).is_err(), "output params go through the mixer");
+    s.bind(src, vco_ref(&s, &[], vco, 2)).unwrap();
+    // Re-learning a target replaces its source; one target, one source.
+    let other = MidiSource::Cc { channel: 0, controller: 2 };
+    s.bind(other, vco_ref(&s, &[], vco, 2)).unwrap();
+    assert_eq!(s.midi_bindings().len(), 1);
+    // Structural edits resend the table; all of it stays real-time safe.
+    s.add_node("fx.delay", [0.0; 2]).unwrap();
+    s.engine().take_midi_sender().unwrap().send(cc(2, 1.0));
+    render(&mut engine, 256, 0);
+    s.unbind(&vco_ref(&s, &[], vco, 2));
+    assert!(s.midi_bindings().is_empty());
+    render(&mut engine, 256, 10_000_000);
 }

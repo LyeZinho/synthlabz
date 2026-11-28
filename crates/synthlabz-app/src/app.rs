@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use synthlabz_engine::engine::{MixerParam, MixerTarget};
+use synthlabz_engine::midimap::{self, MidiSource, ParamRef};
 use synthlabz_engine::{Cable, Category, MIXER_CHANNELS, MidiEvent, NodeId, Session, presets};
 use synthlabz_io::MidiNotice;
 
@@ -124,6 +125,11 @@ pub enum Message {
     ExitScope(usize),
     GroupSelection,
     SaveToLibrary(NodeId),
+    // MIDI Learn (parameters of the scope being edited)
+    Learn(NodeId, u16),
+    Unlearn(NodeId, u16),
+    /// A message from a hardware controller (already applied by the engine).
+    MidiInput(MidiEvent),
     // mixer
     Mixer(MixerTarget, MixerParam, f32),
     QuickInsert(u8, &'static str),
@@ -159,6 +165,8 @@ pub struct App {
     pub midi_ports: Vec<String>,
     pub midi_activity: Option<Instant>,
     pub user_library: Vec<UserPreset>,
+    /// Parameter waiting for a controller to be moved (MIDI Learn).
+    pub learning: Option<ParamRef>,
     config_dir: PathBuf,
     /// Config changed at this instant; written once it settles.
     config_dirty: Option<Instant>,
@@ -212,6 +220,7 @@ impl App {
             midi_ports: Vec::new(),
             midi_activity: None,
             user_library,
+            learning: None,
             config_dir,
             config_dirty: None,
             inspector_gesture: false,
@@ -330,6 +339,49 @@ impl App {
         self.fit_view();
     }
 
+    /// Reference to parameter `param` of `node` in the scope being edited.
+    pub fn param_ref(&self, node: NodeId, param: u16) -> Option<ParamRef> {
+        let kind = self.session.scoped_graph().nodes.get(&node)?.kind.clone();
+        Some(ParamRef { path: self.session.scope().to_vec(), node, kind, param })
+    }
+
+    /// Learned `(node, param)` pairs of the scope being edited.
+    pub fn learned_in_scope(&self) -> Vec<(NodeId, u16)> {
+        let scope = self.session.scope();
+        let bindings = self.session.midi_bindings().iter();
+        bindings.filter(|b| b.target.path == scope).map(|b| (b.target.node, b.target.param)).collect()
+    }
+
+    /// Controller and target of the pending learn, in the scope being edited.
+    pub fn learning_in_scope(&self) -> Option<(NodeId, u16)> {
+        let t = self.learning.as_ref().filter(|t| t.path == self.session.scope())?;
+        Some((t.node, t.param))
+    }
+
+    pub fn project(&self) -> Project {
+        let mut p = Project::new(self.session.graph().clone(), self.session.mix().clone(), self.camera);
+        p.midi = self.session.midi_bindings().to_vec();
+        p
+    }
+
+    fn param_name(&self, target: &ParamRef) -> String {
+        midimap::resolve(self.session.graph(), target).map(|(_, d)| d.name.to_string()).unwrap_or_default()
+    }
+
+    fn on_midi_input(&mut self, event: MidiEvent) {
+        if let (Some(target), Some((source, _))) = (self.learning.clone(), MidiSource::of(&event)) {
+            self.learning = None;
+            let name = self.param_name(&target);
+            let r = self.session.bind(source, target);
+            if self.report(r).is_some() {
+                self.toast(format!("{} → {name}", source.label()), false);
+            }
+        }
+        if self.session.mirror_midi(&event) {
+            self.dirty = true;
+        }
+    }
+
     fn canvas_center_world(&self) -> Point {
         self.camera.to_world(Point::new(self.viewport.width / 2.0, self.viewport.height / 2.0))
     }
@@ -426,6 +478,8 @@ impl App {
             Message::NewProject => {
                 let r = self.session.load(synthlabz_engine::Graph::new());
                 self.report(r);
+                self.session.set_midi_bindings(Vec::new());
+                self.learning = None;
                 self.selection.clear();
                 self.project_path = None;
                 self.dirty = false;
@@ -436,6 +490,8 @@ impl App {
                 let r = self.session.load(p.graph);
                 if self.report(r).is_some() {
                     self.session.apply_mix(&p.mix);
+                    self.session.set_midi_bindings(p.midi);
+                    self.learning = None;
                     self.bpm_text = format!("{:.0}", p.mix.bpm);
                     self.camera = p.camera.map(Into::into).unwrap_or_default();
                     self.toast(format!("Aberto {}", path.display()), false);
@@ -450,7 +506,7 @@ impl App {
                 }
             }
             Message::SaveProject => {
-                let p = Project::new(self.session.graph().clone(), self.session.mix().clone(), self.camera);
+                let p = self.project();
                 return Task::perform(project::save(p, self.project_path.clone()), Message::ProjectSaved);
             }
             Message::ProjectSaved(Ok(path)) => {
@@ -561,6 +617,27 @@ impl App {
                     Err(e) => self.toast(e, true),
                 }
             }
+            Message::Learn(node, param) => {
+                let Some(target) = self.param_ref(node, param) else { return Task::none() };
+                if self.learning.as_ref() == Some(&target) {
+                    self.learning = None;
+                } else if midimap::resolve(self.session.graph(), &target).is_none() {
+                    self.toast("Este parâmetro não pode ser controlado por MIDI", true);
+                } else {
+                    self.toast(
+                        format!("Mova um controlo MIDI para mapear «{}»", self.param_name(&target)),
+                        false,
+                    );
+                    self.learning = Some(target);
+                }
+            }
+            Message::Unlearn(node, param) => {
+                if let Some(target) = self.param_ref(node, param) {
+                    self.session.unbind(&target);
+                    self.dirty = true;
+                }
+            }
+            Message::MidiInput(event) => self.on_midi_input(event),
             Message::Mixer(target, param, value) => {
                 self.session.set_mixer(target, param, value);
                 self.dirty = true;
@@ -619,6 +696,7 @@ impl App {
                 MidiNotice::Message { event, .. } => {
                     self.keyboard.observe(&event);
                     self.midi_activity = Some(now);
+                    let _ = self.update(Message::MidiInput(event));
                 }
                 MidiNotice::Error(e) => self.toast(e, true),
             }
@@ -725,6 +803,7 @@ impl App {
                 self.add_item(item, at);
             }
             CanvasMsg::Open(id) => return self.update(Message::OpenContainer(id)),
+            CanvasMsg::Learn(n, p) => return self.update(Message::Learn(n, p)),
         }
         Task::none()
     }
@@ -755,6 +834,7 @@ impl App {
         match code {
             Code::Space => return self.update(Message::TogglePlay),
             Code::Delete | Code::Backspace => return self.update(Message::DeleteSelection),
+            Code::Escape if self.learning.is_some() => self.learning = None,
             Code::Escape if self.selection.is_empty() && !self.session.scope().is_empty() => {
                 let depth = self.session.scope().len() - 1;
                 return self.update(Message::ExitScope(depth));
@@ -913,6 +993,24 @@ mod tests {
     }
 
     #[test]
+    fn midi_learn_view_renders_headless() {
+        let (mut app, _engine) = app();
+        let _ = app.update(Message::NewProject);
+        let _ = app.update(Message::LibraryAdd(LibraryItem::Node("flt.svf")));
+        let flt = *app.selection.iter().next().unwrap();
+        let _ = app.update(Message::Learn(flt, 1));
+        let _ = app.update(cc(74, 0.4));
+        let _ = app.update(Message::Learn(flt, 2));
+        app.fit_view();
+        let mut sim =
+            iced_test::simulator::Simulator::with_size(Default::default(), (1600.0, 1000.0), app.view());
+        let snap = sim.snapshot(&app.theme()).expect("snapshot");
+        let dir = std::env::temp_dir().join("synthlabz_snapshots_learn");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(snap.matches_image(dir.join("learn.png")).expect("write snapshot"));
+    }
+
+    #[test]
     fn container_view_renders_headless() {
         let (mut app, _engine) = app();
         let poly = poly_id(&app);
@@ -998,5 +1096,64 @@ mod tests {
         assert!(b.favorites.contains("fx.reverb"));
         assert_eq!(LayoutNode::from_state(&b.panes), LayoutNode::from_state(&a.panes));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cc(controller: u8, value: f32) -> Message {
+        Message::MidiInput(MidiEvent::ControlChange { channel: 0, controller, value })
+    }
+
+    #[test]
+    fn right_click_learn_binds_the_next_controller_and_mirrors_it() {
+        let (mut app, _engine) = app();
+        let _ = app.update(Message::NewProject);
+        let _ = app.update(Message::LibraryAdd(LibraryItem::Node("flt.svf")));
+        let flt = *app.selection.iter().next().unwrap();
+        let _ = app.update(Message::Canvas(CanvasMsg::Learn(flt, 1)));
+        assert_eq!(app.learning.as_ref().map(|t| (t.node, t.param)), Some((flt, 1)));
+        let _ = app.update(cc(74, 0.0));
+        assert!(app.learning.is_none(), "first controller completes the learn");
+        assert_eq!(app.learned_in_scope(), vec![(flt, 1)]);
+        let _ = app.update(cc(74, 1.0));
+        let max = synthlabz_engine::nodes::find("flt.svf").unwrap().params[1].max;
+        assert_eq!(app.session.graph().nodes[&flt].params[1], max, "knob follows the controller");
+        let _ = app.update(Message::Unlearn(flt, 1));
+        assert!(app.learned_in_scope().is_empty());
+    }
+
+    #[test]
+    fn escape_cancels_learning_and_unlearnable_params_are_refused() {
+        let (mut app, _engine) = app();
+        let out = *app.session.graph().nodes.iter().find(|(_, n)| n.kind == "io.output").unwrap().0;
+        let _ = app.update(Message::Learn(out, 0));
+        assert!(app.learning.is_none(), "output params are not learnable");
+        let poly = poly_id(&app);
+        let _ = app.update(Message::Learn(poly, 0));
+        assert!(app.learning.is_some());
+        app.selection = [poly].into();
+        let _ = app.update(key(Code::Escape));
+        assert!(app.learning.is_none());
+        assert_eq!(app.selection.len(), 1, "first Escape only cancels the learn");
+    }
+
+    #[test]
+    fn learned_controls_inside_containers_and_in_projects() {
+        let (mut app, _engine) = app();
+        let poly = poly_id(&app);
+        let _ = app.update(Message::OpenContainer(poly));
+        let vco = *app.session.scoped_graph().nodes.iter().find(|(_, n)| n.kind == "osc.vco").unwrap().0;
+        let _ = app.update(Message::Learn(vco, 2));
+        let _ = app.update(cc(20, 0.5));
+        let _ = app.update(Message::ExitScope(0));
+        assert!(app.learned_in_scope().is_empty(), "inner bindings are shown inside only");
+        // Works while the container is closed.
+        let _ = app.update(cc(20, 1.0));
+        let tune = &app.session.graph().scope(&[poly]).unwrap().nodes[&vco].params[2];
+        assert_eq!(*tune, synthlabz_engine::nodes::find("osc.vco").unwrap().params[2].max);
+        let project = app.project();
+        assert_eq!(project.midi.len(), 1);
+        let back = Project::from_ron(&project.to_ron().unwrap()).unwrap();
+        assert_eq!(back.midi, project.midi);
+        let _ = app.update(Message::NewProject);
+        assert!(app.session.midi_bindings().is_empty());
     }
 }

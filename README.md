@@ -96,8 +96,13 @@ Projetos são ficheiros `.slz` (RON) com o patch, mixer, BPM e câmara.
 ## Roadmap
 
 - [x] Fase 1 — motor lock-free, compilador com feedback, 19 nodes, áudio/MIDI, UI completa do Patch
-- [ ] Fase 2 — Poly-Container (N vozes com alocação automática), MIDI learn (clique direito),
-      sub-patches com macros (agrupar → node com 4 knobs), janelas destacáveis (`iced::window`),
-      layout dos painéis guardado no projeto
+- [ ] Fase 2
+  - [x] Poly-Container (1–16 vozes, roubo de vozes, vozes adormecem), sub-patches, Ctrl+G agrupar,
+        biblioteca do utilizador, layout e favoritos persistidos
+  - [x] MIDI Learn — botão direito num knob (ou no slider do inspector) e mover um controlo;
+        CC / pitch bend / pressure → qualquer parâmetro, também dentro de containers. Aplicado
+        na thread de áudio (precisão de bloco, funciona com a janela minimizada); guardado no `.slz`
+  - [ ] Macros com nome: expor knobs internos escolhidos no node do sub-patch
+  - [ ] Janelas destacáveis (`iced::window`)
 - [ ] Fase 3 — Sequencer / Piano Roll, gravação de automação
 - [ ] Fase 4 — Performance view, editor de samples/wavetables, SIMD nos nodes mais pesados

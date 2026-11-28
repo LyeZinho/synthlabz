@@ -138,6 +138,8 @@ pub enum Command {
         value: f32,
     },
     SwapPlan(Box<Plan>),
+    /// Replaces the MIDI Learn table.
+    SetBindings(crate::midimap::BindingTable),
     SetPlaying(bool),
     SetBpm(f32),
     Locate(f64),
@@ -155,6 +157,7 @@ pub enum Command {
 pub enum Garbage {
     Node(#[allow(dead_code)] Box<NodeInstance>),
     Plan(#[allow(dead_code)] Box<Plan>),
+    Bindings(#[allow(dead_code)] crate::midimap::BindingTable),
 }
 
 /// Monotonic clock shared by event producers and the audio thread.
@@ -303,6 +306,7 @@ pub struct AudioEngine {
 
     nodes: Vec<Option<Box<NodeInstance>>>,
     plan: Option<Box<Plan>>,
+    bindings: crate::midimap::BindingTable,
     events: Vec<TimedEvent>,
     chunk_events: Vec<TimedEvent>,
     channel_bufs: Vec<f32>,
@@ -354,6 +358,7 @@ pub fn create(config: EngineConfig) -> (EngineHandle, AudioEngine) {
         clock,
         nodes: (0..MAX_NODES).map(|_| None).collect(),
         plan: None,
+        bindings: Box::new([]),
         events: Vec::with_capacity(MAX_EVENTS),
         chunk_events: Vec::with_capacity(MAX_EVENTS),
         channel_bufs: vec![0.0; MIXER_CHANNELS * 2 * MAX_BLOCK],
@@ -394,6 +399,7 @@ impl AudioEngine {
         self.drain_commands();
         let budget_ns = total as f64 * 1e9 / self.sr as f64;
         self.collect_events(now_ns, budget_ns as u64, total);
+        self.apply_bindings();
 
         let mut pos = 0;
         let mut ev_cursor = 0;
@@ -435,6 +441,26 @@ impl AudioEngine {
         }
         if used > 1.0 {
             t.overloads.fetch_add(1, relaxed());
+        }
+    }
+
+    /// MIDI Learn: drives bound parameters from this callback's controller events.
+    fn apply_bindings(&mut self) {
+        use crate::midimap::{MidiSource, NO_INNER};
+        if self.bindings.is_empty() {
+            return;
+        }
+        for e in &self.events {
+            let Some((source, norm)) = MidiSource::of(&e.event) else { continue };
+            for b in self.bindings.iter().filter(|b| b.source == source) {
+                let value = b.desc.from_norm(norm);
+                let Some(Some(n)) = self.nodes.get_mut(b.slot as usize) else { continue };
+                if b.inner == NO_INNER {
+                    n.set_param(b.param as usize, value);
+                } else {
+                    n.processor.set_inner_param(b.inner, b.param, value);
+                }
+            }
         }
     }
 
@@ -485,6 +511,10 @@ impl AudioEngine {
                     if let Some(old) = self.plan.replace(plan) {
                         self.retire(Garbage::Plan(old));
                     }
+                }
+                Command::SetBindings(table) => {
+                    let old = std::mem::replace(&mut self.bindings, table);
+                    self.retire(Garbage::Bindings(old));
                 }
                 Command::SetPlaying(p) => {
                     if self.playing && !p {
