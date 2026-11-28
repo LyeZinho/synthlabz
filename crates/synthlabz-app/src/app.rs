@@ -98,7 +98,7 @@ pub enum Message {
     Redo,
     NewProject,
     OpenProject,
-    ProjectOpened(Result<(PathBuf, Project), String>),
+    ProjectOpened(Result<(PathBuf, Box<Project>), String>),
     SaveProject,
     ProjectSaved(Result<PathBuf, String>),
     SelectDevice(String),
@@ -583,7 +583,10 @@ impl App {
                 self.dirty = false;
                 self.camera = Camera::default();
             }
-            Message::OpenProject => return Task::perform(project::pick_and_load(), Message::ProjectOpened),
+            Message::OpenProject => {
+                let boxed = |r: Result<(PathBuf, Project), String>| r.map(|(path, p)| (path, Box::new(p)));
+                return Task::perform(project::pick_and_load(), move |r| Message::ProjectOpened(boxed(r)));
+            }
             Message::ProjectOpened(Ok((path, p))) => {
                 let r = self.session.load(p.graph);
                 if self.report(r).is_some() {
