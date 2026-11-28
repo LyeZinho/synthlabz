@@ -699,3 +699,63 @@ fn locate_and_live_song_edits_are_real_time_safe() {
     assert!(run(&mut engine, 20, 90_000_000) > 0.01);
     s.tick();
 }
+
+fn loop_over(s: &mut Session, beats: f64) {
+    use synthlabz_engine::song::{LoopRegion, PPQ, SongEdit};
+    let end = (beats * PPQ as f64) as u64;
+    s.edit_song(SongEdit::SetLoop(Some(LoopRegion { start: 0, end, enabled: true }))).unwrap();
+}
+
+#[test]
+fn loop_wraps_every_lap_without_drift() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut s, mut engine) = song_setup(1.0);
+    loop_over(&mut s, 1.0);
+    s.set_playing(true);
+    let blocks = 11_250u64; // 256 frames each = 60 s at 48 kHz = 120 beats at 120 bpm
+    let mut loudest = 0.0f32;
+    for i in 0..blocks {
+        loudest = loudest.max(peak(&render(&mut engine, 256, i * 5_333_333)));
+        let beat = s.engine_ref().telemetry.beat.load();
+        assert!((0.0..1.0).contains(&beat), "beat {beat} escaped the loop at block {i}");
+    }
+    let t = &s.engine_ref().telemetry;
+    assert_eq!(
+        t.loops.load(Relaxed),
+        120,
+        "exactly 120 beats rendered: one wrap per beat, none lost or doubled"
+    );
+    assert_eq!(t.dropped_events.load(Relaxed), 0);
+    assert!(loudest > 0.01, "notes keep sounding on every lap");
+}
+
+#[test]
+fn notes_crossing_the_loop_end_are_cut_and_nothing_hangs() {
+    use synthlabz_engine::song::{Note, PPQ, SongEdit};
+    let (mut s, mut engine) = song_setup(1.0);
+    let p = s.song().patterns[0].id;
+    // A note longer than the loop (4 beats in a 0.5-beat loop).
+    s.edit_song(SongEdit::AddNotes {
+        pattern: p,
+        notes: vec![Note { start: 0, key: 64, length: 4 * PPQ as u64, velocity: 100 }],
+    })
+    .unwrap();
+    loop_over(&mut s, 0.5);
+    s.set_playing(true);
+    run(&mut engine, 200, 0);
+    s.set_playing(false);
+    run(&mut engine, 200, 2_000_000_000);
+    assert!(run(&mut engine, 10, 4_000_000_000) < 1e-4, "no stuck notes after stop");
+}
+
+#[test]
+fn disabling_the_loop_lets_playback_run_on() {
+    use synthlabz_engine::song::{LoopRegion, SongEdit};
+    let (mut s, mut engine) = song_setup(1.0);
+    loop_over(&mut s, 1.0);
+    s.set_playing(true);
+    run(&mut engine, 400, 0);
+    s.edit_song(SongEdit::SetLoop(Some(LoopRegion { start: 0, end: 960, enabled: false }))).unwrap();
+    run(&mut engine, 400, 3_000_000_000);
+    assert!(s.engine_ref().telemetry.beat.load() > 1.5, "free-running past the old loop end");
+}

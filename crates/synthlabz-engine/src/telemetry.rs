@@ -73,6 +73,8 @@ pub struct Telemetry {
     pub frames: AtomicU64,
     /// Events dropped because the block event buffer was full.
     pub dropped_events: AtomicU32,
+    /// Times the playhead wrapped around the loop region.
+    pub loops: AtomicU32,
     /// Most recent block size requested by the host.
     pub block_size: AtomicU32,
 }

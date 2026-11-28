@@ -632,6 +632,7 @@ impl Session {
         self.song_version += 1;
         let snapshot = crate::sequencer::compile_song(&self.song);
         self.queue(Command::SetSong(Box::new(snapshot)));
+        self.queue(Command::SetLoop(self.song.active_loop_beats()));
         self.tick();
     }
 

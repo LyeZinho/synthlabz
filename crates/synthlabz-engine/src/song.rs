@@ -407,6 +407,12 @@ impl Song {
         self.track_mut(track)?.clips.get_mut(index).ok_or(SongError::NoSuchClip)
     }
 
+    /// The enabled loop region in beats, for the engine.
+    pub fn active_loop_beats(&self) -> Option<(f64, f64)> {
+        let l = self.loop_region.filter(|l| l.enabled)?;
+        Some((l.start as f64 / PPQ as f64, l.end as f64 / PPQ as f64))
+    }
+
     /// End of the last clip (or loop end), in ticks.
     pub fn end(&self) -> Tick {
         let clips = self.tracks.iter().flat_map(|t| &t.clips).map(Clip::end).max().unwrap_or(0);
