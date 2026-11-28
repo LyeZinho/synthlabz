@@ -183,6 +183,13 @@ where
     T: SizedSample + FromSample<f32> + 'static,
 {
     let channels = config.channels as usize;
+    // Debug builds abort on any allocation inside the callback; release runs it bare.
+    #[cfg(debug_assertions)]
+    use assert_no_alloc::assert_no_alloc as rt_guard;
+    #[cfg(not(debug_assertions))]
+    fn rt_guard(f: impl FnOnce()) {
+        f()
+    }
     let is_f32 = T::FORMAT == SampleFormat::F32;
     let mut scratch = vec![0.0f32; if is_f32 { 0 } else { SCRATCH_FRAMES * channels.max(1) }];
     let data = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -195,10 +202,7 @@ where
                 render_into(&mut engine, out, channels, &mut scratch);
             }
         };
-        #[cfg(debug_assertions)]
-        assert_no_alloc::assert_no_alloc(run);
-        #[cfg(not(debug_assertions))]
-        run();
+        rt_guard(run);
     };
     let err = move |e: cpal::Error| {
         log_stream_error(&e);

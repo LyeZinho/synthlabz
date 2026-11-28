@@ -1,7 +1,9 @@
 //! Real-time guarantees of the engine, checked end to end.
 //!
 //! The global allocator aborts the test binary if anything inside
-//! `assert_no_alloc(|| ...)` allocates or frees memory.
+//! `assert_no_alloc(|| ...)` allocates or frees memory. The guard only exists
+//! in debug builds, so the suite runs there (`cargo test`).
+#![cfg(debug_assertions)]
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use synthlabz_engine::engine::{self, AudioEngine, MixerParam, MixerTarget};
