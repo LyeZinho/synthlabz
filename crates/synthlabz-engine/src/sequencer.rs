@@ -160,6 +160,7 @@ impl SeqRuntime {
         b0: f64,
         bpf: f64,
         frames: usize,
+        limit: f64,
         routes: &mut [Vec<TimedEvent>],
     ) -> usize {
         let Some(song) = self.song.as_deref() else { return 0 };
@@ -186,7 +187,7 @@ impl SeqRuntime {
                 }
             }
             // Note-ons starting in this chunk (retrigger if the key still sounds).
-            while let Some(n) = notes.get(self.next[t]).filter(|n| n.start < b1) {
+            while let Some(n) = notes.get(self.next[t]).filter(|n| n.start < b1.min(limit)) {
                 self.next[t] += 1;
                 let at = offset(n.start);
                 let bit = 1u128 << n.key;
@@ -303,12 +304,12 @@ mod tests {
         rt.swap(Box::new(snap), 0.0);
         let bpf = 0.01;
         let mut r = routes();
-        rt.render(0.0, bpf, 64, &mut r); // beats 0..0.64
+        rt.render(0.0, bpf, 64, f64::INFINITY, &mut r); // beats 0..0.64
         assert!(r[1].is_empty());
-        rt.render(0.64, bpf, 64, &mut r); // 0.64..1.28 → on at frame 36
+        rt.render(0.64, bpf, 64, f64::INFINITY, &mut r); // 0.64..1.28 → on at frame 36
         assert_eq!(kinds(&r[1]), vec![(36, "on", 60)]);
         r[1].clear();
-        rt.render(1.28, bpf, 64, &mut r); // off at 1.5 → frame 22
+        rt.render(1.28, bpf, 64, f64::INFINITY, &mut r); // off at 1.5 → frame 22
         assert_eq!(kinds(&r[1]), vec![(22, "off", 60)]);
     }
 
@@ -318,7 +319,7 @@ mod tests {
         let mut rt = SeqRuntime::default();
         rt.swap(Box::new(snap), 0.0);
         let mut r = routes();
-        rt.render(0.0, 0.01, 128, &mut r);
+        rt.render(0.0, 0.01, 128, f64::INFINITY, &mut r);
         // A 5-tick note (0.52 frames here) still sounds for at least one frame.
         assert_eq!(kinds(&r[1]), vec![(0, "on", 60), (1, "off", 60), (50, "on", 62)]);
         r[1].clear();
@@ -327,8 +328,22 @@ mod tests {
         // Seeking back replays from there.
         r[1].clear();
         rt.seek(0.0);
-        rt.render(0.0, 0.01, 10, &mut r);
+        rt.render(0.0, 0.01, 10, f64::INFINITY, &mut r);
         assert_eq!(kinds(&r[1]).first(), Some(&(0, "on", 60)));
+    }
+
+    #[test]
+    fn notes_at_or_past_the_limit_wait_for_the_next_lap() {
+        let snap = compile_song(&song(&[n(Q, 60, Q / 2)], clip(0, 4 * Q, 0)));
+        let mut rt = SeqRuntime::default();
+        rt.swap(Box::new(snap), 0.0);
+        let mut r = routes();
+        // The chunk overshoots a loop end at beat 1.0 by a fraction of a frame.
+        rt.render(0.5, 0.01, 51, 1.0, &mut r);
+        assert!(r[1].is_empty(), "the note at the loop end belongs to the next lap");
+        rt.seek(0.0);
+        rt.render(0.995, 0.01, 4, f64::INFINITY, &mut r);
+        assert_eq!(kinds(&r[1]).len(), 1, "without a limit it plays");
     }
 
     #[test]
@@ -338,7 +353,7 @@ mod tests {
         let mut rt = SeqRuntime::default();
         rt.swap(Box::new(snap), 0.0);
         let mut r: Vec<Vec<TimedEvent>> = (0..1 + MAX_TRACKS).map(|_| Vec::with_capacity(16)).collect();
-        let dropped = rt.render(0.0, 0.01, 64, &mut r);
+        let dropped = rt.render(0.0, 0.01, 64, f64::INFINITY, &mut r);
         assert_eq!((r[1].len(), r[1].capacity(), dropped), (16, 16, 24));
     }
 }

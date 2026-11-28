@@ -144,6 +144,8 @@ pub enum Command {
         slot: u32,
         table: crate::macros::MacroTable,
     },
+    /// Sets or clears the loop region (beats).
+    SetLoop(Option<(f64, f64)>),
     /// Replaces the song being played.
     SetSong(Box<crate::sequencer::SongSnapshot>),
     /// Replaces the MIDI Learn table.
@@ -323,6 +325,8 @@ pub struct AudioEngine {
     /// Scratch for nodes fed by several streams.
     merge: Vec<TimedEvent>,
     seq: crate::sequencer::SeqRuntime,
+    /// Active loop `(start, end)` in beats.
+    loop_region: Option<(f64, f64)>,
     /// Release every sequencer note at the next chunk (stop / locate / panic).
     seq_release: bool,
     channel_bufs: Vec<f32>,
@@ -379,6 +383,7 @@ pub fn create(config: EngineConfig) -> (EngineHandle, AudioEngine) {
         routes: (0..MidiRoutes::STREAMS).map(|_| Vec::with_capacity(MAX_EVENTS)).collect(),
         merge: Vec::with_capacity(MAX_EVENTS),
         seq: Default::default(),
+        loop_region: None,
         seq_release: false,
         channel_bufs: vec![0.0; MIXER_CHANNELS * 2 * MAX_BLOCK],
         master: vec![0.0; 2 * MAX_BLOCK],
@@ -423,7 +428,7 @@ impl AudioEngine {
         let mut pos = 0;
         let mut ev_cursor = 0;
         while pos < total {
-            let frames = (total - pos).min(MAX_BLOCK);
+            let frames = (total - pos).min(MAX_BLOCK).min(self.frames_to_loop_end());
             for r in self.routes.iter_mut() {
                 r.clear();
             }
@@ -437,6 +442,7 @@ impl AudioEngine {
             }
             self.render_sequencer(frames);
             self.render_chunk(frames);
+            self.wrap_loop();
             let dst = &mut out[pos * channels..(pos + frames) * channels];
             for (i, frame) in dst.chunks_exact_mut(channels).enumerate() {
                 let l = self.master[i];
@@ -467,6 +473,33 @@ impl AudioEngine {
         }
     }
 
+    /// Frames until the playhead reaches the loop end (so a chunk never spans
+    /// the jump); unbounded when not looping or already past the end.
+    fn frames_to_loop_end(&self) -> usize {
+        let bpf = self.bpm as f64 / 60.0 / self.sr as f64;
+        match self.loop_region {
+            Some((_, end)) if self.playing && self.beat < end => {
+                (((end - self.beat) / bpf).ceil() as usize).max(1)
+            }
+            _ => usize::MAX,
+        }
+    }
+
+    /// Jumps back to the loop start once the chunk crossed the loop end. The
+    /// overshoot (under one frame) is carried over so laps never drift; the
+    /// notes still sounding are cut at the start of the next chunk.
+    fn wrap_loop(&mut self) {
+        let Some((start, end)) = self.loop_region else { return };
+        if !self.playing || self.beat < end {
+            return;
+        }
+        self.beat = start + (self.beat - end);
+        self.seq.seek(start);
+        self.seq_release = true;
+        self.telemetry.loops.fetch_add(1, relaxed());
+        self.telemetry.beat.store(self.beat);
+    }
+
     /// Sequencer notes of this chunk into the track routes.
     fn render_sequencer(&mut self, frames: usize) {
         let mut dropped = 0;
@@ -475,7 +508,8 @@ impl AudioEngine {
         }
         if self.playing {
             let bpf = self.bpm as f64 / 60.0 / self.sr as f64;
-            dropped += self.seq.render(self.beat, bpf, frames, &mut self.routes);
+            let limit = self.loop_region.map_or(f64::INFINITY, |(_, end)| end);
+            dropped += self.seq.render(self.beat, bpf, frames, limit, &mut self.routes);
         }
         if dropped > 0 {
             self.telemetry.dropped_events.fetch_add(dropped as u32, relaxed());
@@ -556,6 +590,9 @@ impl AudioEngine {
                         _ => table,
                     };
                     self.retire(Garbage::Macros(old));
+                }
+                Command::SetLoop(region) => {
+                    self.loop_region = region.filter(|(s, e)| e > s);
                 }
                 Command::SetSong(song) => {
                     if let Some(old) = self.seq.swap(song, self.beat) {
