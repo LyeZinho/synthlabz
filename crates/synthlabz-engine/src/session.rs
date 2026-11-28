@@ -5,13 +5,50 @@
 //! the commands in an order that guarantees the audio thread never runs a plan
 //! that references a slot whose processor is missing or of the wrong type.
 
+use crate::MIXER_CHANNELS;
 use crate::compiler::{self, CompileError, Compiled};
 use crate::engine::{Command, EngineHandle, MixerParam, MixerTarget, NodeInstance};
 use crate::graph::{Cable, Graph, GraphError, InPort, NodeId, OutPort};
 use crate::nodes::OUTPUT_KIND;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 const HISTORY_LIMIT: usize = 200;
+
+/// UI-visible state of one mixer strip (mirrors what the engine applies).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StripState {
+    pub gain: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+impl Default for StripState {
+    fn default() -> Self {
+        Self { gain: 1.0, pan: 0.0, mute: false, solo: false }
+    }
+}
+
+/// Mixer + transport settings (saved with projects).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MixState {
+    pub channels: [StripState; MIXER_CHANNELS],
+    pub master: StripState,
+    pub bpm: f32,
+    pub metronome: bool,
+}
+
+impl Default for MixState {
+    fn default() -> Self {
+        Self {
+            channels: [StripState::default(); MIXER_CHANNELS],
+            master: StripState::default(),
+            bpm: 120.0,
+            metronome: false,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -29,6 +66,8 @@ pub struct Session {
     feedback_cables: Vec<Cable>,
     undo: Vec<Graph>,
     redo: Vec<Graph>,
+    mix: MixState,
+    playing: bool,
 }
 
 impl Session {
@@ -41,7 +80,49 @@ impl Session {
             feedback_cables: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            mix: MixState::default(),
+            playing: false,
         }
+    }
+
+    /// Re-attaches the session to a fresh engine (audio device changed or was
+    /// lost): every processor is re-instantiated and the mixer/transport state is
+    /// replayed. Returns the old handle.
+    pub fn rebind(&mut self, engine: EngineHandle) -> Result<EngineHandle, SessionError> {
+        let old = std::mem::replace(&mut self.engine, engine);
+        self.pending.clear();
+        let graph = std::mem::take(&mut self.graph);
+        self.commit(graph)?;
+        let mix = self.mix.clone();
+        self.apply_mix(&mix);
+        let playing = self.playing;
+        self.set_playing(playing);
+        Ok(old)
+    }
+
+    pub fn mix(&self) -> &MixState {
+        &self.mix
+    }
+
+    pub fn playing(&self) -> bool {
+        self.playing
+    }
+
+    /// Applies a whole mixer/transport state (project load, rebind).
+    pub fn apply_mix(&mut self, mix: &MixState) {
+        for (i, s) in mix.channels.iter().enumerate() {
+            self.apply_strip(MixerTarget::Channel(i as u8), *s);
+        }
+        self.apply_strip(MixerTarget::Master, mix.master);
+        self.set_bpm(mix.bpm);
+        self.set_metronome(mix.metronome);
+    }
+
+    fn apply_strip(&mut self, target: MixerTarget, s: StripState) {
+        self.set_mixer(target, MixerParam::Gain, s.gain);
+        self.set_mixer(target, MixerParam::Pan, s.pan);
+        self.set_mixer(target, MixerParam::Mute, if s.mute { 1.0 } else { 0.0 });
+        self.set_mixer(target, MixerParam::Solo, if s.solo { 1.0 } else { 0.0 });
     }
 
     pub fn graph(&self) -> &Graph {
@@ -287,11 +368,13 @@ impl Session {
     // ---- transport & mixer -------------------------------------------------
 
     pub fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
         self.queue(Command::SetPlaying(playing));
         self.tick();
     }
 
     pub fn set_bpm(&mut self, bpm: f32) {
+        self.mix.bpm = bpm.clamp(20.0, 400.0);
         self.queue(Command::SetBpm(bpm));
         self.tick();
     }
@@ -302,11 +385,24 @@ impl Session {
     }
 
     pub fn set_metronome(&mut self, on: bool) {
+        self.mix.metronome = on;
         self.queue(Command::SetMetronome(on));
         self.tick();
     }
 
     pub fn set_mixer(&mut self, target: MixerTarget, param: MixerParam, value: f32) {
+        let strip = match target {
+            MixerTarget::Master => Some(&mut self.mix.master),
+            MixerTarget::Channel(c) => self.mix.channels.get_mut(c as usize),
+        };
+        if let Some(s) = strip {
+            match param {
+                MixerParam::Gain => s.gain = value.clamp(0.0, 2.0),
+                MixerParam::Pan => s.pan = value.clamp(-1.0, 1.0),
+                MixerParam::Mute => s.mute = value >= 0.5,
+                MixerParam::Solo => s.solo = value >= 0.5,
+            }
+        }
         self.queue(Command::Mixer { target, param, value });
         self.tick();
     }

@@ -7,6 +7,11 @@ license.workspace = true
 
 [dependencies]
 synthlabz-engine.workspace = true
+cpal.workspace = true
+midir.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+assert_no_alloc.workspace = true
 
 [lints]
 workspace = true

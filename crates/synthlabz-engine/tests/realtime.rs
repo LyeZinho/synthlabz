@@ -317,3 +317,23 @@ fn concurrent_editing_stress() {
     let v = s.engine_ref().telemetry.plan_version.load(std::sync::atomic::Ordering::Relaxed);
     assert!(v > 0);
 }
+
+#[test]
+fn rebind_restores_patch_and_mixer_on_a_new_engine() {
+    let (mut s, mut old_engine) = setup();
+    let osc = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(osc, 0), inp(o, 0)).unwrap();
+    s.set_mixer(MixerTarget::Channel(0), MixerParam::Mute, 1.0);
+    render(&mut old_engine, 256, 0);
+
+    let (handle, mut engine) = engine::create(EngineConfig::new(44_100.0));
+    let _old = s.rebind(handle).unwrap();
+    render(&mut engine, 256, 0);
+    assert_eq!(engine.live_nodes(), 2);
+    assert_eq!(peak(&render(&mut engine, 256, 0)), 0.0, "mute survived the rebind");
+    s.set_mixer(MixerTarget::Channel(0), MixerParam::Mute, 0.0);
+    render(&mut engine, 256, 0);
+    assert!(peak(&render(&mut engine, 256, 0)) > 0.3);
+    assert!(s.mix().channels[0].gain == 1.0 && !s.mix().channels[0].mute);
+}
