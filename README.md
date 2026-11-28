@@ -106,5 +106,5 @@ Projetos são ficheiros `.slz` (RON) com o patch, mixer, BPM e câmara.
         cada macro tem nome e um intervalo de/até por alvo (pode ser invertido). Aplicadas na thread
         de áudio, por isso seguem cabos CV/LFO, MIDI Learn e (no futuro) automação
   - [ ] Janelas destacáveis (`iced::window`)
-- [ ] Fase 3 — Sequencer / Piano Roll, gravação de automação
+- [ ] Fase 3 — Sequencer / Piano Roll, gravação de automação (plano: `docs/plans/sequencer.md`)
 - [ ] Fase 4 — Performance view, editor de samples/wavetables, SIMD nos nodes mais pesados
