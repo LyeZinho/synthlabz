@@ -481,6 +481,24 @@ impl Session {
         Ok(v)
     }
 
+    /// Like [`set_param`](Self::set_param) for a node at any scope `path`
+    /// (MIDI-learned controls keep working while another scope is open).
+    pub fn set_param_at(
+        &mut self,
+        path: &[NodeId],
+        id: NodeId,
+        param: usize,
+        value: f32,
+    ) -> Result<f32, SessionError> {
+        if self.graph.scope(path).is_none() {
+            return Err(GraphError::Invalid("scope no longer exists".into()).into());
+        }
+        let saved = std::mem::replace(&mut self.scope, path.to_vec());
+        let r = self.set_param(id, param, value);
+        self.scope = saved;
+        r
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

@@ -2,11 +2,12 @@
 
 use crate::audio_host::AudioHost;
 use crate::canvas::{CanvasMsg, LibraryItem};
+use crate::config::{self, AppConfig, LayoutNode, UserPreset};
 use crate::keyboard::{KeyMsg, Keyboard};
 use crate::layout::{Camera, graph_bounds};
 use crate::project::{self, Project};
 use iced::keyboard::{self as kb, key::Physical};
-use iced::widget::pane_grid::{self, Axis, Configuration};
+use iced::widget::pane_grid;
 use iced::{Element, Point, Size, Subscription, Task, Theme, Vector, event, window};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use synthlabz_engine::engine::{MixerParam, MixerTarget};
 use synthlabz_engine::{Cable, Category, MIXER_CHANNELS, MidiEvent, NodeId, Session, presets};
 use synthlabz_io::MidiNotice;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PaneKind {
     Library,
     Canvas,
@@ -118,6 +119,11 @@ pub enum Message {
     InspectorParam(NodeId, usize, f32),
     InspectorGestureEnd,
     Rename(NodeId, String),
+    // containers
+    OpenContainer(NodeId),
+    ExitScope(usize),
+    GroupSelection,
+    SaveToLibrary(NodeId),
     // mixer
     Mixer(MixerTarget, MixerParam, f32),
     QuickInsert(u8, &'static str),
@@ -152,6 +158,10 @@ pub struct App {
     pub toasts: Vec<Toast>,
     pub midi_ports: Vec<String>,
     pub midi_activity: Option<Instant>,
+    pub user_library: Vec<UserPreset>,
+    config_dir: PathBuf,
+    /// Config changed at this instant; written once it settles.
+    config_dirty: Option<Instant>,
     inspector_gesture: bool,
     scratch: Vec<f32>,
 }
@@ -166,27 +176,17 @@ impl App {
 
     /// Builds the app around an existing session (used by `boot` and by tests).
     pub fn new(session: Session, audio: AudioHost) -> Self {
-        let panes = pane_grid::State::with_configuration(Configuration::Split {
-            axis: Axis::Vertical,
-            ratio: 0.16,
-            a: Box::new(Configuration::Pane(PaneKind::Library)),
-            b: Box::new(Configuration::Split {
-                axis: Axis::Horizontal,
-                ratio: 0.64,
-                a: Box::new(Configuration::Split {
-                    axis: Axis::Vertical,
-                    ratio: 0.79,
-                    a: Box::new(Configuration::Pane(PaneKind::Canvas)),
-                    b: Box::new(Configuration::Pane(PaneKind::Inspector)),
-                }),
-                b: Box::new(Configuration::Split {
-                    axis: Axis::Horizontal,
-                    ratio: 0.56,
-                    a: Box::new(Configuration::Pane(PaneKind::Mixer)),
-                    b: Box::new(Configuration::Pane(PaneKind::Keyboard)),
-                }),
-            }),
-        });
+        Self::with_config(session, audio, config::config_dir())
+    }
+
+    /// Builds the app with its user configuration stored in `config_dir`.
+    pub fn with_config(session: Session, audio: AudioHost, config_dir: PathBuf) -> Self {
+        let cfg = AppConfig::load_from(&config_dir);
+        let layout = cfg.layout.filter(LayoutNode::is_valid).unwrap_or_else(config::default_layout);
+        let panes = pane_grid::State::with_configuration(layout.to_configuration());
+        let favorites =
+            cfg.favorites.iter().filter_map(|id| synthlabz_engine::nodes::find(id).map(|d| d.id)).collect();
+        let user_library = config::load_library(&config_dir);
         let mut app = Self {
             session,
             audio,
@@ -199,7 +199,7 @@ impl App {
             selected_cable: None,
             library_drag: None,
             search: String::new(),
-            favorites: BTreeSet::new(),
+            favorites,
             collapsed: BTreeSet::new(),
             meters: Meters::default(),
             scope: VecDeque::with_capacity(SCOPE_LEN),
@@ -211,6 +211,9 @@ impl App {
             toasts: Vec::new(),
             midi_ports: Vec::new(),
             midi_activity: None,
+            user_library,
+            config_dir,
+            config_dirty: None,
             inspector_gesture: false,
             scratch: Vec::with_capacity(8192),
         };
@@ -287,9 +290,44 @@ impl App {
     }
 
     pub fn fit_view(&mut self) {
-        if let Some(b) = graph_bounds(self.session.graph()) {
+        if let Some(b) = graph_bounds(self.session.scoped_graph()) {
             self.camera = Camera::fit(b, self.viewport);
         }
+    }
+
+    fn mark_config(&mut self) {
+        self.config_dirty = Some(Instant::now());
+    }
+
+    pub fn save_config(&mut self) {
+        self.config_dirty = None;
+        let cfg = AppConfig {
+            favorites: self.favorites.iter().map(|s| s.to_string()).collect(),
+            layout: LayoutNode::from_state(&self.panes),
+            audio_device: self.audio.info.as_ref().map(|i| i.device_name.clone()),
+        };
+        if let Err(e) = cfg.save_to(&self.config_dir) {
+            self.toast(format!("Não foi possível guardar a configuração: {e}"), true);
+        }
+    }
+
+    /// Display names of the open container path, outermost first.
+    pub fn breadcrumb(&self) -> Vec<String> {
+        let path = self.session.scope();
+        (0..path.len())
+            .map(|i| {
+                let g = self.session.graph().scope(&path[..i]);
+                let node = g.and_then(|g| g.nodes.get(&path[i]));
+                node.and_then(|n| n.label.clone()).unwrap_or_else(|| "Container".into())
+            })
+            .collect()
+    }
+
+    fn change_scope(&mut self, f: impl FnOnce(&mut Session)) {
+        f(&mut self.session);
+        self.selection.clear();
+        self.selected_cable = None;
+        self.fit_view();
     }
 
     fn canvas_center_world(&self) -> Point {
@@ -312,6 +350,14 @@ impl App {
                 let r = self.session.insert_graph(&frag, delta);
                 if let Some(ids) = self.report(r) {
                     self.selection = ids.into_iter().collect();
+                }
+            }
+            LibraryItem::User(i) => {
+                let Some(p) = self.user_library.get(i) else { return };
+                let node = p.node.clone();
+                let r = self.session.insert_node(&node, [at.x, at.y]);
+                if let Some(id) = self.report(r) {
+                    self.selection = [id].into();
                 }
             }
         }
@@ -418,9 +464,13 @@ impl App {
                     self.toast(e, true);
                 }
             }
-            Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => self.panes.resize(split, ratio),
+            Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
+                self.panes.resize(split, ratio);
+                self.mark_config();
+            }
             Message::PaneDragged(pane_grid::DragEvent::Dropped { pane, target }) => {
-                self.panes.drop(pane, target)
+                self.panes.drop(pane, target);
+                self.mark_config();
             }
             Message::PaneDragged(_) => {}
             Message::PaneClicked(p) => self.focus = Some(p),
@@ -431,6 +481,7 @@ impl App {
                 if !self.favorites.remove(id) {
                     self.favorites.insert(id);
                 }
+                self.mark_config();
             }
             Message::ToggleCategory(c) => {
                 if !self.collapsed.remove(&c) {
@@ -479,6 +530,37 @@ impl App {
                 self.session.set_label(node, label);
                 self.dirty = true;
             }
+            Message::OpenContainer(id) => {
+                let r = self.session.enter(id);
+                if let Err(e) = r {
+                    self.toast(e.to_string(), true);
+                } else {
+                    self.change_scope(|_| {});
+                }
+            }
+            Message::ExitScope(depth) => self.change_scope(|s| s.exit_to(depth)),
+            Message::GroupSelection => {
+                let ids: Vec<NodeId> = self.selection.iter().copied().collect();
+                let r = self.session.group(&ids);
+                if let Some(id) = self.report(r) {
+                    self.selection = [id].into();
+                    self.toast("Agrupado em sub-patch — duplo-clique para abrir", false);
+                }
+            }
+            Message::SaveToLibrary(id) => {
+                let Some(node) = self.session.scoped_graph().nodes.get(&id).cloned() else {
+                    return Task::none();
+                };
+                let name = node.label.clone().unwrap_or_else(|| "Sub-patch".into());
+                let preset = UserPreset { name: name.clone(), node };
+                match config::save_preset(&self.config_dir, &preset) {
+                    Ok(_) => {
+                        self.user_library = config::load_library(&self.config_dir);
+                        self.toast(format!("“{name}” guardado na biblioteca"), false);
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            }
             Message::Mixer(target, param, value) => {
                 self.session.set_mixer(target, param, value);
                 self.dirty = true;
@@ -510,7 +592,7 @@ impl App {
     }
 
     fn prune_selection(&mut self) {
-        let g = self.session.graph();
+        let g = self.session.scoped_graph();
         self.selection.retain(|id| g.nodes.contains_key(id));
         if self.selected_cable.is_some_and(|c| !g.cables.contains(&c)) {
             self.selected_cable = None;
@@ -563,6 +645,9 @@ impl App {
             self.scope.push_back(*v);
         }
         self.toasts.retain(|t| t.until > now);
+        if self.config_dirty.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)) {
+            self.save_config();
+        }
     }
 
     fn on_canvas(&mut self, msg: CanvasMsg) -> Task<Message> {
@@ -600,7 +685,7 @@ impl App {
             CanvasMsg::MoveSelection(d) => {
                 let ids: Vec<NodeId> = self.selection.iter().copied().collect();
                 for id in ids {
-                    if let Some(n) = self.session.graph().nodes.get(&id) {
+                    if let Some(n) = self.session.scoped_graph().nodes.get(&id) {
                         let pos = [n.pos[0] + d.x, n.pos[1] + d.y];
                         self.session.move_node(id, pos);
                     }
@@ -628,7 +713,7 @@ impl App {
                 self.report(r);
             }
             CanvasMsg::ResetParam(n, p) => {
-                if let Ok(d) = self.session.graph().descriptor(n) {
+                if let Ok(d) = self.session.scoped_graph().descriptor(n) {
                     let default = d.params[p as usize].default;
                     self.session.checkpoint();
                     let r = self.session.set_param(n, p as usize, default);
@@ -639,6 +724,7 @@ impl App {
                 self.library_drag = None;
                 self.add_item(item, at);
             }
+            CanvasMsg::Open(id) => return self.update(Message::OpenContainer(id)),
         }
         Task::none()
     }
@@ -655,8 +741,9 @@ impl App {
                 Code::KeyO => self.update(Message::OpenProject),
                 Code::KeyN => self.update(Message::NewProject),
                 Code::KeyD => self.update(Message::DuplicateSelection),
+                Code::KeyG => self.update(Message::GroupSelection),
                 Code::KeyA => {
-                    self.selection = self.session.graph().nodes.keys().copied().collect();
+                    self.selection = self.session.scoped_graph().nodes.keys().copied().collect();
                     Task::none()
                 }
                 _ => Task::none(),
@@ -668,6 +755,10 @@ impl App {
         match code {
             Code::Space => return self.update(Message::TogglePlay),
             Code::Delete | Code::Backspace => return self.update(Message::DeleteSelection),
+            Code::Escape if self.selection.is_empty() && !self.session.scope().is_empty() => {
+                let depth = self.session.scope().len() - 1;
+                return self.update(Message::ExitScope(depth));
+            }
             Code::Escape => {
                 self.selection.clear();
                 self.selected_cable = None;
@@ -715,7 +806,8 @@ mod tests {
 
     fn app() -> (App, AudioEngine) {
         let (handle, engine) = engine::create(EngineConfig::new(48_000.0));
-        (App::new(Session::new(handle), AudioHost::detached()), engine)
+        let dir = std::env::temp_dir().join(format!("synthlabz-app-test-{}", std::process::id()));
+        (App::with_config(Session::new(handle), AudioHost::detached(), dir), engine)
     }
 
     fn render(engine: &mut AudioEngine, blocks: usize) -> f32 {
@@ -818,5 +910,93 @@ mod tests {
         assert!(snap.matches_image(dir.join("synthlabz_ui.png")).expect("write snapshot"));
         let written = std::fs::read_dir(&dir).expect("snapshot dir").count();
         assert_eq!(written, 1, "snapshot written to {}", dir.display());
+    }
+
+    #[test]
+    fn container_view_renders_headless() {
+        let (mut app, _engine) = app();
+        let poly = poly_id(&app);
+        app.selection = [poly].into();
+        let _ = app.update(Message::OpenContainer(poly));
+        let mut sim =
+            iced_test::simulator::Simulator::with_size(Default::default(), (1600.0, 1000.0), app.view());
+        let snap = sim.snapshot(&app.theme()).expect("snapshot");
+        let dir = std::env::temp_dir().join("synthlabz_snapshots_container");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(snap.matches_image(dir.join("container.png")).expect("write snapshot"));
+    }
+
+    fn ctrl(code: Code) -> Message {
+        Message::KeyPressed(Physical::Code(code), kb::Modifiers::CTRL, false)
+    }
+
+    fn poly_id(app: &App) -> NodeId {
+        *app.session.graph().nodes.iter().find(|(_, n)| n.is_container()).unwrap().0
+    }
+
+    #[test]
+    fn open_container_shows_its_inner_patch_and_escape_leaves() {
+        let (mut app, _engine) = app();
+        let poly = poly_id(&app);
+        let _ = app.update(Message::Canvas(CanvasMsg::Open(poly)));
+        assert_eq!(app.session.scope(), &[poly]);
+        assert_eq!(app.breadcrumb(), vec!["Poly Synth".to_string()]);
+        assert!(app.session.scoped_graph().nodes.values().any(|n| n.kind == "sub.voice"));
+        // Inside, Ctrl+A selects inner nodes only.
+        let _ = app.update(ctrl(Code::KeyA));
+        assert_eq!(app.selection.len(), app.session.scoped_graph().nodes.len());
+        let _ = app.update(key(Code::Escape)); // clears selection
+        let _ = app.update(key(Code::Escape)); // leaves the container
+        assert!(app.session.scope().is_empty());
+        assert!(app.breadcrumb().is_empty());
+    }
+
+    #[test]
+    fn ctrl_g_groups_the_selection_into_a_sub_patch() {
+        let (mut app, mut engine) = app();
+        let _ = app.update(Message::NewProject);
+        let _ = app.update(Message::LibraryAdd(LibraryItem::Node("osc.vco")));
+        let _ = app.update(Message::LibraryAdd(LibraryItem::Node("fx.drive")));
+        app.selection = app.session.graph().nodes.keys().copied().collect();
+        let _ = app.update(ctrl(Code::KeyG));
+        render(&mut engine, 2);
+        assert_eq!(app.session.graph().nodes.len(), 1);
+        let id = *app.selection.iter().next().unwrap();
+        assert!(app.session.graph().nodes[&id].is_container());
+        let _ = app.update(ctrl(Code::KeyZ));
+        assert_eq!(app.session.graph().nodes.len(), 2, "grouping is one undo step");
+    }
+
+    #[test]
+    fn sub_patches_saved_to_the_library_can_be_reinserted() {
+        let (mut app, _engine) = app();
+        let _ = std::fs::remove_dir_all(app.config_dir.join("library"));
+        let poly = poly_id(&app);
+        let _ = app.update(Message::Rename(poly, "Lib Test Pad".into()));
+        let _ = app.update(Message::SaveToLibrary(poly));
+        let i = app.user_library.iter().position(|p| p.name == "Lib Test Pad").expect("saved");
+        let before = app.session.graph().nodes.len();
+        let _ = app.update(Message::LibraryAdd(LibraryItem::User(i)));
+        assert_eq!(app.session.graph().nodes.len(), before + 1);
+        let new = *app.selection.iter().next().unwrap();
+        let n = &app.session.graph().nodes[&new];
+        assert!(n.is_container() && n.subgraph.is_some());
+    }
+
+    #[test]
+    fn favorites_and_layout_persist_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("synthlabz-cfg-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (handle, _engine) = engine::create(EngineConfig::new(48_000.0));
+        let mut a = App::with_config(Session::new(handle), AudioHost::detached(), dir.clone());
+        let _ = a.update(Message::ToggleFavorite("fx.reverb"));
+        let split = *a.panes.layout().splits().next().unwrap();
+        let _ = a.update(Message::PaneResized(pane_grid::ResizeEvent { split, ratio: 0.3 }));
+        a.save_config();
+        let (handle, _engine) = engine::create(EngineConfig::new(48_000.0));
+        let b = App::with_config(Session::new(handle), AudioHost::detached(), dir.clone());
+        assert!(b.favorites.contains("fx.reverb"));
+        assert_eq!(LayoutNode::from_state(&b.panes), LayoutNode::from_state(&a.panes));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

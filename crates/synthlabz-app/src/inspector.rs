@@ -21,8 +21,46 @@ fn kv<'a>(k: &'a str, v: String) -> Element<'a, Message> {
     row![text(k).size(12).color(TEXT_DIM), space::horizontal(), text(v).size(12)].into()
 }
 
+/// Voices, open / save actions of a container node.
+fn container_panel(app: &App, id: NodeId) -> Element<'_, Message> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut lanes = row![].spacing(3);
+    if let Some(m) = app.session.voice_monitor(id).filter(|_| app.session.scope().is_empty()) {
+        let voices = m.voices.load(Relaxed) as usize;
+        for v in 0..voices {
+            let note = m.notes[v].load(Relaxed);
+            let awake = m.awake[v].load(Relaxed) != 0;
+            let (label, color) = match (note, awake) {
+                (0, false) => ("·".to_string(), TEXT_FAINT),
+                (0, true) => ("~".to_string(), TEXT_DIM),
+                (n, _) => (crate::keyboard::note_name(n - 1), GATE),
+            };
+            lanes = lanes.push(container(text(label).size(10).color(color)).padding([3, 4]).style(lcd));
+        }
+    }
+    column![
+        text("VOZES").size(11).color(TEXT_FAINT),
+        scrollable(lanes).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(2).scroller_width(2)
+        )),
+        row![
+            button(text("Abrir").size(12)).style(tool).padding([4, 10]).on_press(Message::OpenContainer(id)),
+            button(text("Guardar na biblioteca").size(12))
+                .style(tool)
+                .padding([4, 10])
+                .on_press(Message::SaveToLibrary(id)),
+        ]
+        .spacing(6),
+        text("voices = 1 → sub-patch (sempre ativo); >1 → polifonia com roubo de vozes.")
+            .size(11)
+            .color(TEXT_FAINT),
+    ]
+    .spacing(6)
+    .into()
+}
+
 fn node_view(app: &App, id: NodeId) -> Element<'_, Message> {
-    let graph = app.session.graph();
+    let graph = app.session.scoped_graph();
     let Some(node) = graph.nodes.get(&id) else { return text("").into() };
     let Some(desc) = node.descriptor() else { return text("Tipo desconhecido").into() };
 
@@ -103,6 +141,7 @@ fn node_view(app: &App, id: NodeId) -> Element<'_, Message> {
             .padding([5, 8])
             .style(input),
         rule::horizontal(1),
+        if node.is_container() { container_panel(app, id) } else { space::vertical().height(0).into() },
         params,
         rule::horizontal(1),
         text("LIGAÇÕES").size(11).color(TEXT_FAINT),
@@ -121,7 +160,7 @@ fn node_view(app: &App, id: NodeId) -> Element<'_, Message> {
 }
 
 fn overview(app: &App) -> Element<'_, Message> {
-    let g = app.session.graph();
+    let g = app.session.scoped_graph();
     let fb = app.session.feedback_cables().len();
     let audio = match &app.audio.info {
         Some(i) => format!("{} · {} Hz · {}ch", i.device_name, i.sample_rate, i.channels),
@@ -133,6 +172,8 @@ fn overview(app: &App) -> Element<'_, Message> {
         ("← →  /  ↓ ↑", "oitava / velocity"),
         ("Del", "apagar seleção"),
         ("Ctrl+D", "duplicar"),
+        ("Ctrl+G", "agrupar em sub-patch"),
+        ("Duplo-clique / Esc", "abrir / sair do container"),
         ("Ctrl+Z / Ctrl+Shift+Z", "desfazer / refazer"),
         ("Ctrl+S / Ctrl+O", "guardar / abrir"),
         ("F  ·  duplo-clique vazio", "enquadrar patch"),
@@ -168,7 +209,7 @@ fn overview(app: &App) -> Element<'_, Message> {
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let body: Element<'_, Message> = if let Some(c) = app.selected_cable {
-        let g = app.session.graph();
+        let g = app.session.scoped_graph();
         let target = match c.to.target {
             InTarget::Port(p) => g
                 .descriptor(c.to.node)
@@ -218,7 +259,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .on_press(Message::DeleteSelection),
             ]
             .spacing(6),
-            text("Agrupar em sub-patch com macros chega numa próxima fase.").size(12).color(TEXT_FAINT),
+            button(text("Agrupar em sub-patch  (Ctrl+G)").size(12))
+                .style(tool)
+                .padding([4, 10])
+                .on_press(Message::GroupSelection),
+            text("Os cabos que atravessam a seleção passam pelas entradas/saídas do container; os 4 macros ficam disponíveis no node Sub Inputs.")
+                .size(11)
+                .color(TEXT_FAINT),
         ]
         .spacing(10)
         .into()
