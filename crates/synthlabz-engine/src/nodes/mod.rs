@@ -16,12 +16,32 @@ use crate::types::NodeDescriptor;
 /// Descriptor id of the mixer output node (handled specially by the compiler).
 pub const OUTPUT_KIND: &str = "io.output";
 pub use container::{CONTAINER_KIND, INPUTS_KIND, SUB_OUTPUT_KIND, VOICE_KIND};
+pub use seq::TRACK_KIND;
+
+/// How changing a parameter affects the running patch beyond a value update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restructure {
+    /// Routing changes: recompile the plan (output channel, sequencer track).
+    Plan,
+    /// The processor must be rebuilt (container voice count).
+    Instance,
+}
+
+/// Parameters whose change restructures the patch. They are not MIDI-learnable.
+pub fn restructures(kind: &str, param: usize) -> Option<Restructure> {
+    const TABLE: &[(&str, Option<usize>, Restructure)] = &[
+        (OUTPUT_KIND, None, Restructure::Plan),
+        (TRACK_KIND, Some(0), Restructure::Plan),
+        (CONTAINER_KIND, Some(container::PARAM_VOICES), Restructure::Instance),
+    ];
+    TABLE.iter().find(|(k, p, _)| *k == kind && p.is_none_or(|p| p == param)).map(|(_, _, r)| *r)
+}
 
 /// Whether a node type may be placed at the top level (`inside == false`) or
 /// inside a container (`inside == true`).
 pub fn allowed(kind: &str, inside: bool) -> bool {
     let sub_only = matches!(kind, VOICE_KIND | INPUTS_KIND | SUB_OUTPUT_KIND);
-    let root_only = matches!(kind, CONTAINER_KIND | OUTPUT_KIND | "midi.in");
+    let root_only = matches!(kind, CONTAINER_KIND | OUTPUT_KIND | "midi.in" | TRACK_KIND);
     if inside { !root_only } else { !sub_only }
 }
 
@@ -42,6 +62,7 @@ static REGISTRY: &[NodeDescriptor] = &[
     util::ATTENUVERTER,
     midi::MIDI_IN,
     midi::MIDI_CV,
+    seq::TRACK,
     seq::CLOCK,
     seq::STEPS,
     io::OUTPUT,

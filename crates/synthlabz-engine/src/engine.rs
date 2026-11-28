@@ -6,7 +6,7 @@
 
 use crate::event::{InputEvent, MidiEvent, TimedEvent, schedule_offset};
 use crate::param::ParamState;
-use crate::plan::{NO_BUF, Plan, Step};
+use crate::plan::{MidiRoutes, NO_BUF, Plan, Step};
 use crate::processor::{ProcessCtx, Processor, TransportInfo};
 use crate::telemetry::Telemetry;
 use crate::types::NodeDescriptor;
@@ -315,7 +315,10 @@ pub struct AudioEngine {
     plan: Option<Box<Plan>>,
     bindings: crate::midimap::BindingTable,
     events: Vec<TimedEvent>,
-    chunk_events: Vec<TimedEvent>,
+    /// Per-chunk events of each MIDI stream (`MidiRoutes`): live + one per track.
+    routes: Vec<Vec<TimedEvent>>,
+    /// Scratch for nodes fed by several streams.
+    merge: Vec<TimedEvent>,
     channel_bufs: Vec<f32>,
     master: Vec<f32>,
 
@@ -367,7 +370,8 @@ pub fn create(config: EngineConfig) -> (EngineHandle, AudioEngine) {
         plan: None,
         bindings: Box::new([]),
         events: Vec::with_capacity(MAX_EVENTS),
-        chunk_events: Vec::with_capacity(MAX_EVENTS),
+        routes: (0..MidiRoutes::STREAMS).map(|_| Vec::with_capacity(MAX_EVENTS)).collect(),
+        merge: Vec::with_capacity(MAX_EVENTS),
         channel_bufs: vec![0.0; MIXER_CHANNELS * 2 * MAX_BLOCK],
         master: vec![0.0; 2 * MAX_BLOCK],
         playing: false,
@@ -412,12 +416,15 @@ impl AudioEngine {
         let mut ev_cursor = 0;
         while pos < total {
             let frames = (total - pos).min(MAX_BLOCK);
-            self.chunk_events.clear();
+            for r in self.routes.iter_mut() {
+                r.clear();
+            }
+            let live = &mut self.routes[0];
             while let Some(e) = self.events.get(ev_cursor) {
                 if (e.offset as usize) >= pos + frames {
                     break;
                 }
-                self.chunk_events.push(TimedEvent { offset: e.offset - pos as u32, event: e.event });
+                live.push(TimedEvent { offset: e.offset - pos as u32, event: e.event });
                 ev_cursor += 1;
             }
             self.render_chunk(frames);
@@ -616,7 +623,7 @@ impl AudioEngine {
         let mut active = [false; MIXER_CHANNELS];
 
         if let Some(plan) = self.plan.as_deref_mut() {
-            run_plan(plan, &mut self.nodes, &self.chunk_events, transport, self.sr, frames);
+            run_plan(plan, &mut self.nodes, &self.routes, &mut self.merge, transport, self.sr, frames);
             // Sum taps into channel buffers.
             let pool = &plan.pool;
             for tap in &plan.taps {
@@ -768,10 +775,36 @@ impl Pool {
 }
 
 /// Executes every step of `plan` for one chunk.
+/// Events of the streams in `mask`: none, one stream as is (the common case,
+/// no copy), or several merged into `merge` in offset order (stable insertion,
+/// bounded by its capacity — no allocation).
+fn route_events<'a>(
+    routes: &'a [Vec<TimedEvent>],
+    mask: MidiRoutes,
+    merge: &'a mut Vec<TimedEvent>,
+) -> &'a [TimedEvent] {
+    let mut streams = mask.streams().filter(|&i| i < routes.len());
+    let (Some(first), second) = (streams.next(), streams.next()) else { return &[] };
+    let Some(second) = second else { return &routes[first] };
+    merge.clear();
+    for i in [first, second].into_iter().chain(streams) {
+        for e in &routes[i] {
+            if merge.len() == merge.capacity() {
+                break;
+            }
+            let at = merge.partition_point(|m| m.offset <= e.offset);
+            merge.insert(at, *e);
+        }
+    }
+    merge
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_plan(
     plan: &mut Plan,
     nodes: &mut [Option<Box<NodeInstance>>],
-    events: &[TimedEvent],
+    routes: &[Vec<TimedEvent>],
+    merge: &mut Vec<TimedEvent>,
     transport: TransportInfo,
     sample_rate: f32,
     frames: usize,
@@ -836,7 +869,7 @@ pub(crate) fn run_plan(
                     *slot = buf_mut(b);
                 }
                 let ctx =
-                    ProcessCtx { sample_rate, frames, events: if midi { events } else { &[] }, transport };
+                    ProcessCtx { sample_rate, frames, events: route_events(routes, midi, merge), transport };
                 node.processor.process(
                     &ctx,
                     &ins[..in_idx.len()],
@@ -849,5 +882,38 @@ pub(crate) fn run_plan(
     for &(src, dst) in &plan.feedback {
         let (s, d) = (src as usize * MAX_BLOCK, dst as usize * MAX_BLOCK);
         plan.pool.copy_within(s..s + frames, d);
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn ev(offset: u32, note: u8) -> TimedEvent {
+        TimedEvent { offset, event: MidiEvent::NoteOn { channel: 0, note, velocity: 1.0 } }
+    }
+
+    #[test]
+    fn route_selection_is_copy_free_for_one_stream_and_merges_in_order() {
+        let mut routes: Vec<Vec<TimedEvent>> =
+            (0..MidiRoutes::STREAMS).map(|_| Vec::with_capacity(8)).collect();
+        routes[0].extend([ev(0, 1), ev(10, 2)]);
+        routes[3].extend([ev(5, 3), ev(10, 4)]);
+        let mut merge = Vec::with_capacity(8);
+        assert!(route_events(&routes, MidiRoutes::NONE, &mut merge).is_empty());
+        assert!(std::ptr::eq(route_events(&routes, MidiRoutes::LIVE, &mut merge), routes[0].as_slice()));
+        let both = MidiRoutes::LIVE.union(MidiRoutes::track(2));
+        let notes: Vec<u8> = route_events(&routes, both, &mut merge)
+            .iter()
+            .map(|e| match e.event {
+                MidiEvent::NoteOn { note, .. } => note,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(notes, vec![1, 3, 2, 4], "offset order, stable for equal offsets");
+        // Capacity bounds the merge instead of allocating.
+        let mut small = Vec::with_capacity(2);
+        assert_eq!(route_events(&routes, both, &mut small).len(), 2);
+        assert_eq!(small.capacity(), 2);
     }
 }

@@ -9,7 +9,6 @@
 
 use crate::event::MidiEvent;
 use crate::graph::{Graph, Node, NodeId};
-use crate::nodes::{OUTPUT_KIND, container::PARAM_VOICES};
 use crate::types::ParamDesc;
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +72,7 @@ pub struct MidiBinding {
 /// patch, so neither is learnable.
 pub fn learnable(node: &Node, param: usize) -> bool {
     let Some(desc) = node.descriptor() else { return false };
-    param < desc.params.len() && node.kind != OUTPUT_KIND && !(node.is_container() && param == PARAM_VOICES)
+    param < desc.params.len() && crate::nodes::restructures(&node.kind, param).is_none()
 }
 
 /// Resolves `target` in `graph`: the node and its parameter descriptor.
@@ -145,7 +144,7 @@ mod tests {
         assert!(!learnable(&g.nodes[&vco], 99));
         assert!(!learnable(&g.nodes[&out], 0));
         assert!(learnable(&g.nodes[&poly], 0), "macro 1");
-        assert!(!learnable(&g.nodes[&poly], PARAM_VOICES));
+        assert!(!learnable(&g.nodes[&poly], crate::nodes::container::PARAM_VOICES));
     }
 
     #[test]
