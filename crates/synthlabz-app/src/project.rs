@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use synthlabz_engine::Graph;
 use synthlabz_engine::midimap::MidiBinding;
 use synthlabz_engine::session::MixState;
+use synthlabz_engine::song::Song;
 
-pub const FORMAT_VERSION: u32 = 1;
+/// 2: adds the sequencer song.
+pub const FORMAT_VERSION: u32 = 2;
 pub const EXTENSION: &str = "slz";
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -26,11 +28,21 @@ pub struct Project {
     /// MIDI Learn bindings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi: Vec<MidiBinding>,
+    /// Sequencer song (tracks, patterns, automation).
+    #[serde(default, skip_serializing_if = "Song::is_empty")]
+    pub song: Song,
 }
 
 impl Project {
     pub fn new(graph: Graph, mix: MixState, camera: crate::layout::Camera) -> Self {
-        Self { version: FORMAT_VERSION, graph, mix, camera: Some(camera.into()), midi: Vec::new() }
+        Self {
+            version: FORMAT_VERSION,
+            graph,
+            mix,
+            camera: Some(camera.into()),
+            midi: Vec::new(),
+            song: Song::default(),
+        }
     }
 
     pub fn to_ron(&self) -> Result<String, String> {
@@ -38,7 +50,8 @@ impl Project {
     }
 
     pub fn from_ron(text: &str) -> Result<Self, String> {
-        let p: Project = ron::from_str(text).map_err(|e| format!("Projeto inválido: {e}"))?;
+        let mut p: Project = ron::from_str(text).map_err(|e| format!("Projeto inválido: {e}"))?;
+        p.song.sanitize();
         if p.version > FORMAT_VERSION {
             return Err(format!("Projeto criado por uma versão mais recente (formato {})", p.version));
         }
@@ -96,6 +109,39 @@ mod tests {
         );
         let back = Project::from_ron(&p.to_ron().unwrap()).unwrap();
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn version_1_files_still_open() {
+        // What a v1 build wrote: no `song` field at all.
+        let mut old =
+            Project::new(synthlabz_engine::presets::poly_synth(), MixState::default(), Default::default());
+        old.version = 1;
+        let text = old.to_ron().unwrap();
+        assert!(!text.contains("song"));
+        let p = Project::from_ron(&text).unwrap();
+        assert!(p.song.is_empty());
+        assert_eq!(p.graph, old.graph);
+    }
+
+    #[test]
+    fn songs_roundtrip_in_projects() {
+        use synthlabz_engine::song::{Clip, Note, Outcome, SongEdit};
+        let mut p = Project::new(Graph::new(), MixState::default(), Default::default());
+        let Ok(Outcome::Track(t)) = p.song.apply(SongEdit::AddTrack { name: "Bass".into() }) else {
+            panic!()
+        };
+        let Ok(Outcome::Pattern(pat)) = p.song.apply(SongEdit::AddPattern { name: "A".into(), length: 3840 })
+        else {
+            panic!()
+        };
+        let note = Note { start: 0, key: 36, length: 240, velocity: 110 };
+        p.song.apply(SongEdit::AddNotes { pattern: pat, notes: vec![note] }).unwrap();
+        let clip = Clip { pattern: pat, start: 0, length: 7680, offset: 0 };
+        p.song.apply(SongEdit::AddClip { track: t, clip }).unwrap();
+        let back = Project::from_ron(&p.to_ron().unwrap()).unwrap();
+        assert_eq!(back.song, p.song);
+        assert_eq!(back.version, 2);
     }
 
     #[test]
