@@ -632,3 +632,70 @@ fn track_number_is_routing_not_learnable() {
     assert!(s.bind(MidiSource::Cc { channel: 0, controller: 3 }, target).is_err());
     assert!(s.add_node("seq.track", [0.0; 2]).is_ok());
 }
+
+/// Track 1 with a clip repeating a 1-beat note on C4 for 8 beats; instrument
+/// on Track In `track`.
+fn song_setup(track: f32) -> (Session, AudioEngine) {
+    use synthlabz_engine::song::{Clip, Note, Outcome, PPQ, SongEdit};
+    let q = PPQ as u64;
+    let (mut s, engine) = setup();
+    let (src, _) = instrument_on(&mut s, "seq.track");
+    s.set_param(src, 0, track).unwrap();
+    let Outcome::Track(t) = s.edit_song(SongEdit::AddTrack { name: "Lead".into() }).unwrap() else {
+        panic!()
+    };
+    let Outcome::Pattern(p) = s.edit_song(SongEdit::AddPattern { name: "A".into(), length: q }).unwrap()
+    else {
+        panic!()
+    };
+    s.edit_song(SongEdit::AddNotes {
+        pattern: p,
+        notes: vec![Note { start: 0, key: 60, length: q / 2, velocity: 120 }],
+    })
+    .unwrap();
+    s.edit_song(SongEdit::AddClip {
+        track: t,
+        clip: Clip { pattern: p, start: 0, length: 8 * q, offset: 0 },
+    })
+    .unwrap();
+    (s, engine)
+}
+
+fn run(engine: &mut AudioEngine, blocks: u64, t0: u64) -> f32 {
+    (0..blocks).map(|i| peak(&render(engine, 256, t0 + i * 5_333_333))).fold(0.0, f32::max)
+}
+
+#[test]
+fn song_plays_its_track_through_track_in_without_allocating() {
+    let (mut s, mut engine) = song_setup(1.0);
+    run(&mut engine, 2, 0);
+    assert!(run(&mut engine, 10, 20_000_000) < 1e-4, "stopped: silent");
+    s.set_playing(true);
+    assert!(run(&mut engine, 40, 100_000_000) > 0.01, "playing: the track's notes sound");
+    // Stop releases sequencer notes: the voice dies away, nothing hangs.
+    s.set_playing(false);
+    run(&mut engine, 200, 400_000_000);
+    assert!(run(&mut engine, 10, 1_500_000_000) < 1e-4, "no stuck notes after stop");
+}
+
+#[test]
+fn other_tracks_do_not_reach_this_instrument() {
+    let (mut s, mut engine) = song_setup(2.0); // song only has track 1
+    s.set_playing(true);
+    assert!(run(&mut engine, 40, 0) < 1e-4);
+}
+
+#[test]
+fn locate_and_live_song_edits_are_real_time_safe() {
+    use synthlabz_engine::song::SongEdit;
+    let (mut s, mut engine) = song_setup(1.0);
+    s.set_playing(true);
+    run(&mut engine, 10, 0);
+    s.locate(4.0);
+    run(&mut engine, 4, 60_000_000);
+    // Editing while playing swaps the snapshot (old one retired via garbage).
+    let p = s.song().patterns[0].id;
+    s.edit_song(SongEdit::MoveNotes { pattern: p, indices: vec![0], dt: 0, dkey: 7 }).unwrap();
+    assert!(run(&mut engine, 20, 90_000_000) > 0.01);
+    s.tick();
+}

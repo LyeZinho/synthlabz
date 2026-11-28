@@ -28,6 +28,7 @@ pub mod param;
 pub mod plan;
 pub mod presets;
 pub mod processor;
+pub mod sequencer;
 pub mod session;
 pub mod song;
 pub mod telemetry;

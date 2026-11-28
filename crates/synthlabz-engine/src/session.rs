@@ -298,6 +298,7 @@ impl Session {
         self.apply_mix(&mix);
         let playing = self.playing;
         self.set_playing(playing);
+        self.song_changed();
         Ok(old)
     }
 
@@ -621,8 +622,17 @@ impl Session {
     }
 
     fn replace_song(&mut self, song: Song) -> Song {
+        let old = std::mem::replace(&mut self.song, song);
+        self.song_changed();
+        old
+    }
+
+    /// Bumps the version and sends the recompiled song to the engine.
+    fn song_changed(&mut self) {
         self.song_version += 1;
-        std::mem::replace(&mut self.song, song)
+        let snapshot = crate::sequencer::compile_song(&self.song);
+        self.queue(Command::SetSong(Box::new(snapshot)));
+        self.tick();
     }
 
     /// Applies one song edit as its own undo step.
@@ -637,7 +647,7 @@ impl Session {
     /// [`song_checkpoint`](Self::song_checkpoint)).
     pub fn edit_song_untracked(&mut self, edit: SongEdit) -> Result<Outcome, SessionError> {
         let out = self.song.apply(edit)?;
-        self.song_version += 1;
+        self.song_changed();
         Ok(out)
     }
 

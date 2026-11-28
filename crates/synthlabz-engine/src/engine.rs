@@ -144,6 +144,8 @@ pub enum Command {
         slot: u32,
         table: crate::macros::MacroTable,
     },
+    /// Replaces the song being played.
+    SetSong(Box<crate::sequencer::SongSnapshot>),
     /// Replaces the MIDI Learn table.
     SetBindings(crate::midimap::BindingTable),
     SetPlaying(bool),
@@ -164,6 +166,7 @@ pub enum Garbage {
     Node(#[allow(dead_code)] Box<NodeInstance>),
     Plan(#[allow(dead_code)] Box<Plan>),
     Bindings(#[allow(dead_code)] crate::midimap::BindingTable),
+    Song(#[allow(dead_code)] Box<crate::sequencer::SongSnapshot>),
     Macros(#[allow(dead_code)] crate::macros::MacroTable),
 }
 
@@ -319,6 +322,9 @@ pub struct AudioEngine {
     routes: Vec<Vec<TimedEvent>>,
     /// Scratch for nodes fed by several streams.
     merge: Vec<TimedEvent>,
+    seq: crate::sequencer::SeqRuntime,
+    /// Release every sequencer note at the next chunk (stop / locate / panic).
+    seq_release: bool,
     channel_bufs: Vec<f32>,
     master: Vec<f32>,
 
@@ -372,6 +378,8 @@ pub fn create(config: EngineConfig) -> (EngineHandle, AudioEngine) {
         events: Vec::with_capacity(MAX_EVENTS),
         routes: (0..MidiRoutes::STREAMS).map(|_| Vec::with_capacity(MAX_EVENTS)).collect(),
         merge: Vec::with_capacity(MAX_EVENTS),
+        seq: Default::default(),
+        seq_release: false,
         channel_bufs: vec![0.0; MIXER_CHANNELS * 2 * MAX_BLOCK],
         master: vec![0.0; 2 * MAX_BLOCK],
         playing: false,
@@ -427,6 +435,7 @@ impl AudioEngine {
                 live.push(TimedEvent { offset: e.offset - pos as u32, event: e.event });
                 ev_cursor += 1;
             }
+            self.render_sequencer(frames);
             self.render_chunk(frames);
             let dst = &mut out[pos * channels..(pos + frames) * channels];
             for (i, frame) in dst.chunks_exact_mut(channels).enumerate() {
@@ -455,6 +464,21 @@ impl AudioEngine {
         }
         if used > 1.0 {
             t.overloads.fetch_add(1, relaxed());
+        }
+    }
+
+    /// Sequencer notes of this chunk into the track routes.
+    fn render_sequencer(&mut self, frames: usize) {
+        let mut dropped = 0;
+        if std::mem::take(&mut self.seq_release) {
+            dropped += self.seq.release_all(&mut self.routes, 0);
+        }
+        if self.playing {
+            let bpf = self.bpm as f64 / 60.0 / self.sr as f64;
+            dropped += self.seq.render(self.beat, bpf, frames, &mut self.routes);
+        }
+        if dropped > 0 {
+            self.telemetry.dropped_events.fetch_add(dropped as u32, relaxed());
         }
     }
 
@@ -533,6 +557,11 @@ impl AudioEngine {
                     };
                     self.retire(Garbage::Macros(old));
                 }
+                Command::SetSong(song) => {
+                    if let Some(old) = self.seq.swap(song, self.beat) {
+                        self.retire(Garbage::Song(old));
+                    }
+                }
                 Command::SetBindings(table) => {
                     let old = std::mem::replace(&mut self.bindings, table);
                     self.retire(Garbage::Bindings(old));
@@ -540,6 +569,10 @@ impl AudioEngine {
                 Command::SetPlaying(p) => {
                     if self.playing && !p {
                         self.panic = true;
+                        self.seq_release = true;
+                    }
+                    if !self.playing && p {
+                        self.seq.seek(self.beat);
                     }
                     self.playing = p;
                     self.last_click_beat = -1;
@@ -551,6 +584,8 @@ impl AudioEngine {
                 }
                 Command::Locate(beat) => {
                     self.beat = beat.max(0.0);
+                    self.seq.seek(self.beat);
+                    self.seq_release = true;
                     self.last_click_beat = -1;
                     self.telemetry.beat.store(self.beat);
                 }
@@ -571,6 +606,7 @@ impl AudioEngine {
                 }
                 Command::Panic => {
                     self.panic = true;
+                    self.seq_release = true;
                     for n in self.nodes.iter_mut().flatten() {
                         n.processor.reset();
                     }
