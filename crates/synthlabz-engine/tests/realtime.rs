@@ -337,3 +337,104 @@ fn rebind_restores_patch_and_mixer_on_a_new_engine() {
     assert!(peak(&render(&mut engine, 256, 0)) > 0.3);
     assert!(s.mix().channels[0].gain == 1.0 && !s.mix().channels[0].mute);
 }
+
+fn poly_patch(s: &mut Session) -> NodeId {
+    let midi = s.add_node("midi.in", [0.0; 2]).unwrap();
+    let poly = s.add_node("sys.container", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(midi, 0), inp(poly, 0)).unwrap();
+    s.connect(out(poly, 0), inp(o, 0)).unwrap();
+    s.connect(out(poly, 1), inp(o, 1)).unwrap();
+    poly
+}
+
+#[test]
+fn poly_container_plays_chords_without_allocating() {
+    let (mut s, mut engine) = setup();
+    let poly = poly_patch(&mut s);
+    render(&mut engine, 256, 0);
+    for note in [60, 64, 67, 71] {
+        s.engine().keyboard().send(MidiEvent::NoteOn { channel: 0, note, velocity: 1.0 });
+    }
+    let mut heard = 0.0f32;
+    let mut t = 0u64;
+    for _ in 0..20 {
+        t += 5_333_333;
+        heard = heard.max(peak(&render(&mut engine, 256, t)));
+    }
+    assert!(heard > 0.05, "{heard}");
+    let mon = s.voice_monitor(poly).unwrap();
+    assert_eq!(mon.awake_count(), 4);
+    assert_eq!(mon.voices.load(std::sync::atomic::Ordering::Relaxed), 8);
+}
+
+#[test]
+fn editing_inside_a_container_updates_the_running_voices() {
+    let (mut s, mut engine) = setup();
+    let poly = poly_patch(&mut s);
+    s.enter(poly).unwrap();
+    assert_eq!(s.scope(), &[poly]);
+    let vca = *s.scoped_graph().nodes.iter().find(|(_, n)| n.kind == "util.vca").unwrap().0;
+    render(&mut engine, 256, 0);
+    s.engine().keyboard().send(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 1.0 });
+    for i in 0..6 {
+        render(&mut engine, 256, i * 5_333_333);
+    }
+    assert!(peak(&render(&mut engine, 256, 40_000_000)) > 0.01);
+
+    // Parameter change inside the scope → SetInnerParam, no re-instantiation.
+    s.set_param(vca, 0, 0.0).unwrap();
+    for i in 0..10 {
+        render(&mut engine, 256, 50_000_000 + i * 5_333_333);
+    }
+    assert!(peak(&render(&mut engine, 256, 120_000_000)) < 1e-3, "inner VCA gain reached the voice");
+    assert_eq!(s.graph().scope(&[poly]).unwrap().nodes[&vca].params[0], 0.0);
+
+    // Structural edit inside → container rebuilt in place, still real-time safe.
+    let noise = s.add_node("osc.noise", [0.0; 2]).unwrap();
+    render(&mut engine, 256, 130_000_000);
+    assert!(s.scoped_graph().nodes.contains_key(&noise));
+    assert!(s.add_node("io.output", [0.0; 2]).is_err(), "root-only nodes are rejected inside");
+
+    // Undo out of existence keeps the scope valid.
+    s.exit_to(0);
+    s.remove_node(poly).unwrap();
+    s.enter(poly).unwrap_err();
+    s.undo().unwrap();
+    s.enter(poly).unwrap();
+    render(&mut engine, 256, 140_000_000);
+}
+
+#[test]
+fn voices_param_rebuilds_the_container() {
+    let (mut s, mut engine) = setup();
+    let poly = poly_patch(&mut s);
+    s.set_param(poly, 4, 3.0).unwrap();
+    render(&mut engine, 64, 0);
+    let mon = s.voice_monitor(poly).unwrap();
+    assert_eq!(mon.voices.load(std::sync::atomic::Ordering::Relaxed), 3);
+}
+
+#[test]
+fn grouping_a_running_chain_keeps_it_audible() {
+    let (mut s, mut engine) = setup();
+    let osc = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let flt = s.add_node("flt.svf", [200.0, 0.0]).unwrap();
+    let o = s.add_node("io.output", [400.0, 0.0]).unwrap();
+    s.connect(out(osc, 0), inp(flt, 0)).unwrap();
+    s.connect(out(flt, 0), inp(o, 0)).unwrap();
+    for _ in 0..4 {
+        render(&mut engine, 256, 0);
+    }
+    let before = peak(&render(&mut engine, 256, 0));
+    let c = s.group(&[osc, flt]).unwrap();
+    // A sub-patch runs without notes, like the nodes it replaced.
+    let mut after = 0.0f32;
+    for i in 0..8 {
+        after = after.max(peak(&render(&mut engine, 256, 10_000_000 + i * 5_333_333)));
+    }
+    assert!(s.graph().nodes[&c].is_container());
+    assert!(before > 0.1 && after > 0.1, "before {before} after {after}");
+    assert!(s.undo().unwrap());
+    assert!(s.graph().nodes.contains_key(&osc));
+}

@@ -214,7 +214,7 @@ impl App {
             inspector_gesture: false,
             scratch: Vec::with_capacity(8192),
         };
-        if let Err(e) = app.session.load(presets::subtractive_voice()) {
+        if let Err(e) = app.session.load(presets::poly_synth()) {
             app.toast(format!("Falha a carregar o patch inicial: {e}"), true);
         }
         app.fit_view();
@@ -735,7 +735,10 @@ mod tests {
     #[test]
     fn default_patch_plays_from_the_computer_keyboard() {
         let (mut app, mut engine) = app();
-        assert!(app.session.graph().nodes.len() >= 8, "start-up patch loaded");
+        assert!(
+            app.session.graph().nodes.values().any(|n| n.is_container()),
+            "start-up patch (Poly Synth) loaded"
+        );
         render(&mut engine, 4);
         assert!(render(&mut engine, 4) < 1e-3, "silent before a note");
         let _ = app.update(key(Code::KeyZ));
@@ -780,10 +783,10 @@ mod tests {
         let (mut app, _engine) = app();
         let g = app.session.graph();
         let midi = *g.nodes.iter().find(|(_, n)| n.kind == "midi.in").unwrap().0;
-        let vco = *g.nodes.iter().find(|(_, n)| n.kind == "osc.vco").unwrap().0;
+        let delay = *g.nodes.iter().find(|(_, n)| n.kind == "fx.delay").unwrap().0;
         let msg = CanvasMsg::Connect(
             synthlabz_engine::OutPort { node: midi, port: 0 },
-            synthlabz_engine::InPort { node: vco, target: synthlabz_engine::InTarget::Port(0) },
+            synthlabz_engine::InPort { node: delay, target: synthlabz_engine::InTarget::Port(0) },
         );
         let _ = app.update(Message::Canvas(msg));
         assert!(app.toasts.iter().any(|t| t.error));

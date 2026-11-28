@@ -20,9 +20,16 @@ pub struct Node {
     pub params: Vec<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Inner patch of a container node (poly voice / sub-patch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subgraph: Option<Box<Graph>>,
 }
 
 impl Node {
+    pub fn is_container(&self) -> bool {
+        self.kind == nodes::CONTAINER_KIND
+    }
+
     pub fn descriptor(&self) -> Option<&'static NodeDescriptor> {
         nodes::find(&self.kind)
     }
@@ -68,6 +75,10 @@ pub enum GraphError {
     DuplicateCable,
     #[error("patch is full ({MAX_NODES} nodes)")]
     Full,
+    #[error("`{0}` cannot be placed here")]
+    NotAllowedHere(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// The patch: nodes plus cables.
@@ -86,8 +97,12 @@ impl Graph {
     pub fn add_node(&mut self, kind: &str, pos: [f32; 2]) -> Result<NodeId, GraphError> {
         let desc = nodes::find(kind).ok_or_else(|| GraphError::UnknownKind(kind.to_string()))?;
         let id = self.free_id().ok_or(GraphError::Full)?;
-        self.nodes
-            .insert(id, Node { kind: desc.id.to_string(), pos, params: desc.default_params(), label: None });
+        let subgraph =
+            (desc.id == nodes::CONTAINER_KIND).then(|| Box::new(nodes::container::default_subgraph()));
+        self.nodes.insert(
+            id,
+            Node { kind: desc.id.to_string(), pos, params: desc.default_params(), label: None, subgraph },
+        );
         Ok(id)
     }
 
@@ -176,6 +191,7 @@ impl Graph {
             let n = self.nodes.get_mut(&new).expect("just added");
             n.params.clone_from(&node.params);
             n.label.clone_from(&node.label);
+            n.subgraph.clone_from(&node.subgraph);
             map.insert(*id, new);
         }
         for c in &other.cables {
@@ -187,6 +203,21 @@ impl Graph {
             }
         }
         Ok(map.into_values().collect())
+    }
+
+    /// The graph nested at `path` (a chain of container node ids), if any.
+    pub fn scope(&self, path: &[NodeId]) -> Option<&Graph> {
+        match path.split_first() {
+            None => Some(self),
+            Some((id, rest)) => self.nodes.get(id)?.subgraph.as_deref()?.scope(rest),
+        }
+    }
+
+    pub fn scope_mut(&mut self, path: &[NodeId]) -> Option<&mut Graph> {
+        match path.split_first() {
+            None => Some(self),
+            Some((id, rest)) => self.nodes.get_mut(id)?.subgraph.as_deref_mut()?.scope_mut(rest),
+        }
     }
 
     /// Bounding box of all nodes' positions (min, max), if any.
@@ -208,6 +239,13 @@ impl Graph {
         self.nodes.retain(|id, n| n.descriptor().is_some() && (id.0 as usize) < MAX_NODES);
         for node in self.nodes.values_mut() {
             let desc = node.descriptor().expect("retained above");
+            if desc.id == nodes::CONTAINER_KIND {
+                node.subgraph
+                    .get_or_insert_with(|| Box::new(nodes::container::default_subgraph()))
+                    .sanitize();
+            } else {
+                node.subgraph = None;
+            }
             node.params.resize(desc.params.len(), 0.0);
             for (v, p) in node.params.iter_mut().zip(desc.params) {
                 *v = p.clamp(*v);

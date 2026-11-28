@@ -2,7 +2,7 @@
 //! assignment. Runs on the UI thread whenever the patch structure changes.
 
 use crate::graph::{Graph, InPort, InTarget, NodeId, OutPort};
-use crate::nodes::OUTPUT_KIND;
+use crate::nodes::{INPUTS_KIND, OUTPUT_KIND, SUB_OUTPUT_KIND, VOICE_KIND};
 use crate::plan::{NO_BUF, OutputTap, Plan, Span, Step, ZERO_BUF};
 use crate::{MAX_BLOCK, MAX_PORTS, MIXER_CHANNELS};
 use std::cmp::Reverse;
@@ -199,12 +199,13 @@ pub fn compile(graph: &Graph, version: u64) -> Result<Compiled, CompileError> {
     };
 
     let mut taps = Vec::new();
+    let mut externals = Vec::new();
     let mut exec_order = Vec::new();
     for &id in &order {
         let node = &graph.nodes[&id];
         let desc = node.descriptor().expect("checked");
 
-        if desc.id == OUTPUT_KIND {
+        if desc.id == OUTPUT_KIND || desc.id == SUB_OUTPUT_KIND {
             let left = resolve(&mut b, InPort { node: id, target: InTarget::Port(0) });
             let right = resolve(&mut b, InPort { node: id, target: InTarget::Port(1) });
             let channel = (node.params.first().copied().unwrap_or(1.0).round() as i64 - 1)
@@ -215,7 +216,8 @@ pub fn compile(graph: &Graph, version: u64) -> Result<Compiled, CompileError> {
             continue;
         }
 
-        let mut midi = false;
+        // Voice In always receives the (per-voice) events.
+        let mut midi = desc.id == VOICE_KIND;
         let mut inputs = Vec::with_capacity(desc.inputs.len());
         for (i, port) in desc.inputs.iter().enumerate() {
             let to = InPort { node: id, target: InTarget::Port(i as u16) };
@@ -238,6 +240,9 @@ pub fn compile(graph: &Graph, version: u64) -> Result<Compiled, CompileError> {
         let param_bufs: Vec<u32> = (0..desc.params.len()).map(|_| b.alloc()).collect();
         let outputs: Vec<u32> =
             (0..desc.outputs.len()).map(|p| out_bufs[&OutPort { node: id, port: p as u16 }]).collect();
+        if desc.id == INPUTS_KIND && externals.is_empty() {
+            externals.clone_from(&outputs);
+        }
 
         let step = Step::Node {
             slot: id.0,
@@ -259,8 +264,17 @@ pub fn compile(graph: &Graph, version: u64) -> Result<Compiled, CompileError> {
         pool[start..start + MAX_BLOCK].fill(f32::from_bits(*bits));
     }
 
-    let plan =
-        Plan { steps: b.steps, indices: b.indices, pool, n_bufs: b.n_bufs, n_const, feedback, taps, version };
+    let plan = Plan {
+        steps: b.steps,
+        indices: b.indices,
+        pool,
+        n_bufs: b.n_bufs,
+        n_const,
+        feedback,
+        taps,
+        externals,
+        version,
+    };
     debug_assert_eq!(plan.validate(), Ok(()));
     Ok(Compiled { plan, feedback_cables: back.iter().map(|&i| cables[i]).collect(), order: exec_order })
 }

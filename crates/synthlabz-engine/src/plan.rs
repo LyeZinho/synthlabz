@@ -61,6 +61,9 @@ pub struct Plan {
     /// cables a one-block delay.
     pub(crate) feedback: Vec<(u32, u32)>,
     pub(crate) taps: Vec<OutputTap>,
+    /// Output buffers of the first Sub Inputs node (filled by the enclosing
+    /// container before each block). Empty at the top level.
+    pub(crate) externals: Vec<u32>,
     pub version: u64,
 }
 

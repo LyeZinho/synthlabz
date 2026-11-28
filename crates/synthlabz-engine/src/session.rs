@@ -7,11 +7,14 @@
 
 use crate::MIXER_CHANNELS;
 use crate::compiler::{self, CompileError, Compiled};
-use crate::engine::{Command, EngineHandle, MixerParam, MixerTarget, NodeInstance};
-use crate::graph::{Cable, Graph, GraphError, InPort, NodeId, OutPort};
-use crate::nodes::OUTPUT_KIND;
+use crate::engine::{Command, EngineHandle, MixerParam, MixerTarget, instantiate};
+use crate::graph::{Cable, Graph, GraphError, InPort, Node, NodeId, OutPort};
+use crate::nodes::container::{BuildError, PARAM_VOICES, VoiceMonitor};
+use crate::nodes::{self, OUTPUT_KIND};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 const HISTORY_LIMIT: usize = 200;
 
@@ -56,6 +59,25 @@ pub enum SessionError {
     Graph(#[from] GraphError),
     #[error(transparent)]
     Compile(#[from] CompileError),
+    #[error(transparent)]
+    Build(#[from] BuildError),
+}
+
+/// Whether two containers need a fresh processor (inner structure or voice
+/// count changed) rather than parameter updates.
+fn container_restructured(old: &Node, new: &Node) -> bool {
+    let voices = |n: &Node| n.params.get(PARAM_VOICES).copied();
+    if voices(old) != voices(new) {
+        return true;
+    }
+    match (old.subgraph.as_deref(), new.subgraph.as_deref()) {
+        (Some(a), Some(b)) => {
+            a.cables != b.cables
+                || a.nodes.len() != b.nodes.len()
+                || a.nodes.iter().zip(&b.nodes).any(|((ia, na), (ib, nb))| ia != ib || na.kind != nb.kind)
+        }
+        (a, b) => a.is_some() != b.is_some(),
+    }
 }
 
 pub struct Session {
@@ -68,6 +90,9 @@ pub struct Session {
     redo: Vec<Graph>,
     mix: MixState,
     playing: bool,
+    /// Path of container ids the editor is currently inside (empty = top level).
+    scope: Vec<NodeId>,
+    monitors: HashMap<NodeId, Arc<VoiceMonitor>>,
 }
 
 impl Session {
@@ -82,6 +107,53 @@ impl Session {
             redo: Vec::new(),
             mix: MixState::default(),
             playing: false,
+            scope: Vec::new(),
+            monitors: HashMap::new(),
+        }
+    }
+
+    // ---- scope (editing inside containers) ---------------------------------
+
+    pub fn scope(&self) -> &[NodeId] {
+        &self.scope
+    }
+
+    /// The graph being edited (top level or the open container).
+    pub fn scoped_graph(&self) -> &Graph {
+        self.graph.scope(&self.scope).unwrap_or(&self.graph)
+    }
+
+    /// Opens container `id` of the current scope for editing.
+    pub fn enter(&mut self, id: NodeId) -> Result<(), SessionError> {
+        let node = self.scoped_graph().nodes.get(&id).ok_or(GraphError::NoSuchNode(id))?;
+        if !node.is_container() {
+            return Err(GraphError::Invalid("only containers can be opened".into()).into());
+        }
+        self.scope.push(id);
+        Ok(())
+    }
+
+    /// Leaves to `depth` levels (0 = top level).
+    pub fn exit_to(&mut self, depth: usize) {
+        self.scope.truncate(depth);
+    }
+
+    fn fix_scope(&mut self) {
+        while self.graph.scope(&self.scope).is_none() {
+            self.scope.pop();
+        }
+    }
+
+    /// Live voice activity of a top-level container.
+    pub fn voice_monitor(&self, id: NodeId) -> Option<&Arc<VoiceMonitor>> {
+        self.monitors.get(&id)
+    }
+
+    fn check_allowed(&self, kind: &str) -> Result<(), GraphError> {
+        if nodes::allowed(kind, !self.scope.is_empty()) {
+            Ok(())
+        } else {
+            Err(GraphError::NotAllowedHere(kind.to_string()))
         }
     }
 
@@ -197,27 +269,55 @@ impl Session {
         }
 
         let mut cmds = Vec::new();
+        let param_diffs = |slot: u32, old: &Node, new: &Node, cmds: &mut Vec<Command>| {
+            for (i, (a, b)) in old.params.iter().zip(&new.params).enumerate() {
+                if a != b {
+                    cmds.push(Command::SetParam { slot, param: i as u16, value: *b });
+                }
+            }
+        };
         for (id, node) in &next.nodes {
-            match self.graph.nodes.get(id) {
-                Some(old) if old.kind == node.kind => {
-                    for (i, (a, b)) in old.params.iter().zip(&node.params).enumerate() {
-                        if a != b {
-                            cmds.push(Command::SetParam { slot: id.0, param: i as u16, value: *b });
+            let old = self.graph.nodes.get(id).filter(|old| old.kind == node.kind);
+            match old {
+                Some(old) if !node.is_container() => param_diffs(id.0, old, node, &mut cmds),
+                Some(old) if !container_restructured(old, node) => {
+                    param_diffs(id.0, old, node, &mut cmds);
+                    let (Some(a), Some(b)) = (old.subgraph.as_deref(), node.subgraph.as_deref()) else {
+                        continue;
+                    };
+                    for ((inner, na), nb) in a.nodes.iter().zip(b.nodes.values()) {
+                        for (i, (x, y)) in na.params.iter().zip(&nb.params).enumerate() {
+                            if x != y {
+                                cmds.push(Command::SetInnerParam {
+                                    slot: id.0,
+                                    inner: inner.0,
+                                    param: i as u16,
+                                    value: *y,
+                                });
+                            }
                         }
                     }
                 }
+                // New node, different type, or restructured container: fresh
+                // instance. Replacing a container in place is safe because its
+                // port layout never changes.
                 _ => {
-                    let desc = node.descriptor().ok_or_else(|| GraphError::UnknownKind(node.kind.clone()))?;
-                    let inst = NodeInstance::new(desc, &node.params, sr);
+                    let monitor = node.is_container().then(|| Arc::new(VoiceMonitor::default()));
+                    let inst = instantiate(node, sr, monitor.clone())?;
+                    if let Some(m) = monitor {
+                        self.monitors.insert(*id, m);
+                    }
                     cmds.push(Command::InsertNode { slot: id.0, node: Box::new(inst) });
                 }
             }
         }
+        self.monitors.retain(|id, _| next.nodes.get(id).is_some_and(Node::is_container));
         self.pending.extend(cmds);
 
         self.feedback_cables = compiled.feedback_cables;
         self.queue(Command::SwapPlan(Box::new(compiled.plan)));
         self.graph = next;
+        self.fix_scope();
         self.tick();
         Ok(())
     }
@@ -229,7 +329,9 @@ impl Session {
         f: impl FnOnce(&mut Graph) -> Result<T, GraphError>,
     ) -> Result<T, SessionError> {
         let mut next = self.graph.clone();
-        let out = f(&mut next)?;
+        let scoped =
+            next.scope_mut(&self.scope).ok_or(GraphError::Invalid("scope no longer exists".into()))?;
+        let out = f(scoped)?;
         let prev = self.graph.clone();
         self.commit(next)?;
         self.undo.push(prev);
@@ -241,12 +343,31 @@ impl Session {
     }
 
     pub fn add_node(&mut self, kind: &str, pos: [f32; 2]) -> Result<NodeId, SessionError> {
+        self.check_allowed(kind)?;
         self.edit(|g| g.add_node(kind, pos))
     }
 
     /// Inserts a patch fragment (preset, clipboard, sub-patch) offset by `delta`.
     pub fn insert_graph(&mut self, fragment: &Graph, delta: [f32; 2]) -> Result<Vec<NodeId>, SessionError> {
+        for n in fragment.nodes.values() {
+            self.check_allowed(&n.kind)?;
+        }
         self.edit(|g| g.merge(fragment, delta))
+    }
+
+    /// Inserts a single node (with its inner patch, if a container).
+    pub fn insert_node(&mut self, node: &Node, pos: [f32; 2]) -> Result<NodeId, SessionError> {
+        let mut frag = Graph::new();
+        frag.nodes.insert(NodeId(0), Node { pos, ..node.clone() });
+        Ok(self.insert_graph(&frag, [0.0, 0.0])?[0])
+    }
+
+    /// Moves `ids` into a new sub-patch container (one undo step).
+    pub fn group(&mut self, ids: &[NodeId]) -> Result<NodeId, SessionError> {
+        if !self.scope.is_empty() {
+            return Err(GraphError::Invalid("containers cannot be nested".into()).into());
+        }
+        self.edit(|g| crate::grouping::group(g, ids))
     }
 
     pub fn remove_node(&mut self, id: NodeId) -> Result<(), SessionError> {
@@ -283,6 +404,7 @@ impl Session {
                 if let Some(n) = g.nodes.get_mut(&new) {
                     n.params = src.params.clone();
                     n.label = src.label.clone();
+                    n.subgraph = src.subgraph.clone();
                 }
                 map.insert(*id, new);
             }
@@ -304,13 +426,13 @@ impl Session {
     /// Moves a node on the canvas (no engine traffic, no undo entry per frame —
     /// call [`checkpoint`](Self::checkpoint) when the drag starts).
     pub fn move_node(&mut self, id: NodeId, pos: [f32; 2]) {
-        if let Some(n) = self.graph.nodes.get_mut(&id) {
+        if let Some(n) = self.graph.scope_mut(&self.scope).and_then(|g| g.nodes.get_mut(&id)) {
             n.pos = pos;
         }
     }
 
     pub fn set_label(&mut self, id: NodeId, label: Option<String>) {
-        if let Some(n) = self.graph.nodes.get_mut(&id) {
+        if let Some(n) = self.graph.scope_mut(&self.scope).and_then(|g| g.nodes.get_mut(&id)) {
             n.label = label;
         }
     }
@@ -327,9 +449,29 @@ impl Session {
     /// Sets a parameter. Cheap: sends one command (recompiles only for the Output
     /// node's channel, which changes routing).
     pub fn set_param(&mut self, id: NodeId, param: usize, value: f32) -> Result<f32, SessionError> {
-        let is_output = self.graph.nodes.get(&id).is_some_and(|n| n.kind == OUTPUT_KIND);
+        if let Some(&container) = self.scope.first() {
+            let g = self.graph.scope_mut(&self.scope).ok_or(GraphError::NoSuchNode(container))?;
+            let v = g.set_param(id, param, value)?;
+            self.queue(Command::SetInnerParam {
+                slot: container.0,
+                inner: id.0,
+                param: param as u16,
+                value: v,
+            });
+            self.tick();
+            return Ok(v);
+        }
+        let node = self.graph.nodes.get(&id);
+        let is_output = node.is_some_and(|n| n.kind == OUTPUT_KIND);
+        let restructure = node.is_some_and(|n| n.is_container() && param == PARAM_VOICES);
         let v = self.graph.set_param(id, param, value)?;
-        if is_output {
+        if restructure {
+            let node = self.graph.nodes[&id].clone();
+            let monitor = Arc::new(VoiceMonitor::default());
+            let inst = instantiate(&node, self.engine.sample_rate(), Some(monitor.clone()))?;
+            self.monitors.insert(id, monitor);
+            self.queue(Command::InsertNode { slot: id.0, node: Box::new(inst) });
+        } else if is_output {
             let compiled = self.compile(&self.graph.clone())?;
             self.queue(Command::SwapPlan(Box::new(compiled.plan)));
         } else {
@@ -366,6 +508,7 @@ impl Session {
     /// Loads a whole patch (project open). Clears history.
     pub fn load(&mut self, mut graph: Graph) -> Result<(), SessionError> {
         graph.sanitize();
+        self.scope.clear();
         // Fresh instances for everything: drop the old patch entirely first.
         self.commit(Graph::new())?;
         self.commit(graph)?;

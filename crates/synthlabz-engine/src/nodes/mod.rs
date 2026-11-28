@@ -1,5 +1,6 @@
 //! Built-in node library.
 
+pub mod container;
 pub mod env;
 mod filter;
 mod fx;
@@ -14,6 +15,15 @@ use crate::types::NodeDescriptor;
 
 /// Descriptor id of the mixer output node (handled specially by the compiler).
 pub const OUTPUT_KIND: &str = "io.output";
+pub use container::{CONTAINER_KIND, INPUTS_KIND, SUB_OUTPUT_KIND, VOICE_KIND};
+
+/// Whether a node type may be placed at the top level (`inside == false`) or
+/// inside a container (`inside == true`).
+pub fn allowed(kind: &str, inside: bool) -> bool {
+    let sub_only = matches!(kind, VOICE_KIND | INPUTS_KIND | SUB_OUTPUT_KIND);
+    let root_only = matches!(kind, CONTAINER_KIND | OUTPUT_KIND | "midi.in");
+    if inside { !root_only } else { !sub_only }
+}
 
 static REGISTRY: &[NodeDescriptor] = &[
     osc::VCO,
@@ -35,6 +45,10 @@ static REGISTRY: &[NodeDescriptor] = &[
     seq::CLOCK,
     seq::STEPS,
     io::OUTPUT,
+    container::CONTAINER,
+    container::VOICE,
+    container::INPUTS,
+    container::SUB_OUTPUT,
 ];
 
 /// Every node type available in the library drawer.
@@ -90,7 +104,7 @@ impl Rng {
 }
 
 #[cfg(test)]
-pub(crate) mod testutil {
+pub mod testutil {
     use crate::event::TimedEvent;
     use crate::processor::{ProcessCtx, Processor, TransportInfo};
     use crate::types::NodeDescriptor;
