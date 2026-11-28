@@ -459,6 +459,7 @@ impl App {
     pub fn project(&self) -> Project {
         let mut p = Project::new(self.session.graph().clone(), self.session.mix().clone(), self.camera);
         p.midi = self.session.midi_bindings().to_vec();
+        p.song = self.session.song().clone();
         p
     }
 
@@ -577,6 +578,7 @@ impl App {
                 let r = self.session.load(synthlabz_engine::Graph::new());
                 self.report(r);
                 self.session.set_midi_bindings(Vec::new());
+                self.session.load_song(Default::default());
                 self.learning = None;
                 self.selection.clear();
                 self.project_path = None;
@@ -592,6 +594,7 @@ impl App {
                 if self.report(r).is_some() {
                     self.session.apply_mix(&p.mix);
                     self.session.set_midi_bindings(p.midi);
+                    self.session.load_song(p.song);
                     self.learning = None;
                     self.bpm_text = format!("{:.0}", p.mix.bpm);
                     self.camera = p.camera.map(Into::into).unwrap_or_default();
@@ -1386,5 +1389,22 @@ mod tests {
         let c = App::with_config(Session::new(handle), AudioHost::detached(), dir.clone());
         assert!(pane_of(&c, PaneKind::Library).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_song_travels_with_the_project_and_new_clears_it() {
+        use synthlabz_engine::song::SongEdit;
+        let (mut app, _engine) = app();
+        app.session.edit_song(SongEdit::AddTrack { name: "Drums".into() }).unwrap();
+        let project = app.project();
+        assert_eq!(project.song.tracks[0].name, "Drums");
+        let _ = app.update(Message::NewProject);
+        assert!(app.session.song().is_empty());
+        let _ = app.update(Message::ProjectOpened(Ok((PathBuf::from("/tmp/x.slz"), Box::new(project)))));
+        assert_eq!(app.session.song().tracks[0].name, "Drums");
+        // Ctrl+Z after a song edit undoes the song edit.
+        app.session.edit_song(SongEdit::AddTrack { name: "Bass".into() }).unwrap();
+        let _ = app.update(ctrl(Code::KeyZ));
+        assert_eq!(app.session.song().tracks.len(), 1);
     }
 }
