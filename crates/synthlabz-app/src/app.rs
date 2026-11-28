@@ -6,6 +6,7 @@ use crate::config::{self, AppConfig, LayoutNode, UserPreset};
 use crate::keyboard::{KeyMsg, Keyboard};
 use crate::layout::{Camera, graph_bounds};
 use crate::project::{self, Project};
+use crate::windows;
 use iced::keyboard::{self as kb, key::Physical};
 use iced::widget::pane_grid;
 use iced::{Element, Point, Size, Subscription, Task, Theme, Vector, event, window};
@@ -27,6 +28,9 @@ pub enum PaneKind {
 }
 
 impl PaneKind {
+    pub const ALL: [PaneKind; 5] =
+        [PaneKind::Library, PaneKind::Canvas, PaneKind::Inspector, PaneKind::Mixer, PaneKind::Keyboard];
+
     pub fn title(self) -> &'static str {
         match self {
             PaneKind::Library => "Biblioteca",
@@ -153,6 +157,12 @@ pub enum Message {
     KeyPressed(Physical, kb::Modifiers, bool),
     KeyReleased(Physical),
     WindowUnfocused,
+    // windows
+    Detach(pane_grid::Pane),
+    /// "Acoplar" in a detached window: close it (docking follows).
+    Dock(window::Id),
+    WindowOpened,
+    WindowClosed(window::Id),
 }
 
 pub struct App {
@@ -180,6 +190,11 @@ pub struct App {
     pub midi_ports: Vec<String>,
     pub midi_activity: Option<Instant>,
     pub user_library: Vec<UserPreset>,
+    pub main_window: Option<window::Id>,
+    /// Panels in their own window.
+    pub detached: Vec<(window::Id, PaneKind)>,
+    /// Detached at the last exit; reopened by `boot`.
+    restore_detached: Vec<PaneKind>,
     /// Parameter waiting for a controller to be moved (MIDI Learn).
     pub learning: Option<ParamRef>,
     config_dir: PathBuf,
@@ -194,7 +209,49 @@ pub const SCOPE_LEN: usize = 1024;
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let (session, audio) = AudioHost::boot();
-        (Self::new(session, audio), Task::none())
+        let mut app = Self::new(session, audio);
+        let (id, open) = window::open(windows::main_settings());
+        app.main_window = Some(id);
+        let restore: Vec<Task<Message>> =
+            std::mem::take(&mut app.restore_detached).into_iter().map(|k| app.open_detached(k)).collect();
+        (app, Task::batch(std::iter::once(open.map(|_| Message::WindowOpened)).chain(restore)))
+    }
+
+    fn open_detached(&mut self, kind: PaneKind) -> Task<Message> {
+        let (id, open) = window::open(windows::settings(kind));
+        self.detached.push((id, kind));
+        open.map(|_| Message::WindowOpened)
+    }
+
+    pub fn detached_kind(&self, window: window::Id) -> Option<PaneKind> {
+        self.detached.iter().find(|(id, _)| *id == window).map(|(_, k)| *k)
+    }
+
+    pub fn window_title(&self, window: window::Id) -> String {
+        match self.detached_kind(window) {
+            Some(kind) => format!("{} — SynthLabz", kind.title()),
+            None => self.title(),
+        }
+    }
+
+    pub fn view_window(&self, window: window::Id) -> Element<'_, Message> {
+        match self.detached_kind(window) {
+            Some(kind) => crate::view::detached(self, window, kind),
+            None => self.view(),
+        }
+    }
+
+    fn on_window_closed(&mut self, id: window::Id) -> Task<Message> {
+        if self.main_window == Some(id) {
+            self.save_config();
+            return iced::exit();
+        }
+        if let Some(kind) = self.detached_kind(id) {
+            self.detached.retain(|(w, _)| *w != id);
+            windows::dock(&mut self.panes, kind);
+            self.mark_config();
+        }
+        Task::none()
     }
 
     /// Builds the app around an existing session (used by `boot` and by tests).
@@ -206,7 +263,15 @@ impl App {
     pub fn with_config(session: Session, audio: AudioHost, config_dir: PathBuf) -> Self {
         let cfg = AppConfig::load_from(&config_dir);
         let layout = cfg.layout.filter(LayoutNode::is_valid).unwrap_or_else(config::default_layout);
-        let panes = pane_grid::State::with_configuration(layout.to_configuration());
+        let mut panes = pane_grid::State::with_configuration(layout.to_configuration());
+        // Panels missing from the grid either reopen detached or dock back.
+        let missing: Vec<PaneKind> =
+            PaneKind::ALL.into_iter().filter(|k| !layout.panes().contains(k)).collect();
+        let (restore_detached, dock): (Vec<PaneKind>, Vec<PaneKind>) =
+            missing.into_iter().partition(|k| cfg.detached.contains(k) && windows::can_detach(*k));
+        for kind in dock {
+            windows::dock(&mut panes, kind);
+        }
         let favorites =
             cfg.favorites.iter().filter_map(|id| synthlabz_engine::nodes::find(id).map(|d| d.id)).collect();
         let user_library = config::load_library(&config_dir);
@@ -235,6 +300,9 @@ impl App {
             midi_ports: Vec::new(),
             midi_activity: None,
             user_library,
+            main_window: None,
+            detached: Vec::new(),
+            restore_detached,
             learning: None,
             config_dir,
             config_dirty: None,
@@ -285,6 +353,7 @@ impl App {
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
                 _ => None,
             }),
+            window::close_events().map(Message::WindowClosed),
         ])
     }
 
@@ -329,6 +398,7 @@ impl App {
             favorites: self.favorites.iter().map(|s| s.to_string()).collect(),
             layout: LayoutNode::from_state(&self.panes),
             audio_device: self.audio.info.as_ref().map(|i| i.device_name.clone()),
+            detached: self.detached.iter().map(|(_, k)| *k).collect(),
         };
         if let Err(e) = cfg.save_to(&self.config_dir) {
             self.toast(format!("Não foi possível guardar a configuração: {e}"), true);
@@ -699,6 +769,15 @@ impl App {
                     self.send_note(ev);
                 }
             }
+            Message::Detach(pane) => {
+                if let Some(kind) = windows::undock(&mut self.panes, pane) {
+                    self.mark_config();
+                    return self.open_detached(kind);
+                }
+            }
+            Message::Dock(id) => return window::close(id),
+            Message::WindowOpened => {}
+            Message::WindowClosed(id) => return self.on_window_closed(id),
             Message::WindowUnfocused => {
                 for ev in self.keyboard.release_qwerty() {
                     self.send_note(ev);
@@ -1247,5 +1326,62 @@ mod tests {
         let _ = app.update(Message::ExitScope(0));
         app.selection = [poly].into();
         shot(&app, "outside.png");
+    }
+
+    fn pane_of(app: &App, kind: PaneKind) -> Option<pane_grid::Pane> {
+        app.panes.iter().find(|(_, k)| **k == kind).map(|(p, _)| *p)
+    }
+
+    #[test]
+    fn panels_detach_into_windows_and_dock_back_when_closed() {
+        let (mut app, _engine) = app();
+        let mixer = pane_of(&app, PaneKind::Mixer).unwrap();
+        let _ = app.update(Message::Detach(mixer));
+        assert!(pane_of(&app, PaneKind::Mixer).is_none());
+        let (id, kind) = app.detached[0];
+        assert_eq!(kind, PaneKind::Mixer);
+        assert_eq!(app.window_title(id), "Mixer — SynthLabz");
+        // The detached window renders the mixer on its own.
+        {
+            let mut sim = iced_test::simulator::Simulator::with_size(
+                Default::default(),
+                (900.0, 380.0),
+                app.view_window(id),
+            );
+            assert!(sim.find("Acoplar ↙").is_ok());
+            let snap = sim.snapshot(&app.theme()).expect("snapshot");
+            let dir = std::env::temp_dir().join("synthlabz_snapshots_window");
+            let _ = std::fs::remove_dir_all(&dir);
+            snap.matches_image(dir.join("mixer.png")).expect("write snapshot");
+        }
+        let _ = app.update(Message::WindowClosed(id));
+        assert!(app.detached.is_empty());
+        assert!(pane_of(&app, PaneKind::Mixer).is_some(), "closing the window docks the panel");
+        // The canvas never leaves the main window.
+        let canvas = pane_of(&app, PaneKind::Canvas).unwrap();
+        let _ = app.update(Message::Detach(canvas));
+        assert!(app.detached.is_empty());
+    }
+
+    #[test]
+    fn detached_panels_are_remembered_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("synthlabz-cfg-detach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (handle, _engine) = engine::create(EngineConfig::new(48_000.0));
+        let mut a = App::with_config(Session::new(handle), AudioHost::detached(), dir.clone());
+        let lib = pane_of(&a, PaneKind::Library).unwrap();
+        let _ = a.update(Message::Detach(lib));
+        a.save_config();
+        let (handle, _engine) = engine::create(EngineConfig::new(48_000.0));
+        let b = App::with_config(Session::new(handle), AudioHost::detached(), dir.clone());
+        assert!(pane_of(&b, PaneKind::Library).is_none());
+        assert_eq!(b.restore_detached, vec![PaneKind::Library], "boot reopens it as a window");
+        // A layout missing a panel that was not detached docks it back.
+        let cfg = AppConfig { detached: Vec::new(), ..AppConfig::load_from(&dir) };
+        cfg.save_to(&dir).unwrap();
+        let (handle, _engine) = engine::create(EngineConfig::new(48_000.0));
+        let c = App::with_config(Session::new(handle), AudioHost::detached(), dir.clone());
+        assert!(pane_of(&c, PaneKind::Library).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

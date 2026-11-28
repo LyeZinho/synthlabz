@@ -14,6 +14,7 @@ mod style;
 mod transport;
 mod view;
 mod widgets;
+mod windows;
 
 /// In debug builds every audio callback runs inside `assert_no_alloc`: any heap
 /// allocation or free on the audio thread aborts immediately, so real-time
@@ -23,11 +24,11 @@ mod widgets;
 static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 fn main() -> iced::Result {
-    iced::application(app::App::boot, app::App::update, app::App::view)
-        .title(app::App::title)
+    // A daemon: the main window plus any detached panels, each its own window.
+    iced::daemon(app::App::boot, app::App::update, app::App::view_window)
+        .title(app::App::window_title)
         .subscription(app::App::subscription)
-        .theme(app::App::theme)
-        .window_size((1680.0, 1020.0))
+        .theme(|app: &app::App, _| app.theme())
         .antialiasing(true)
         .run()
 }
