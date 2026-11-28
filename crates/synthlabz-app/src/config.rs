@@ -98,6 +98,9 @@ pub struct AppConfig {
     pub layout: Option<LayoutNode>,
     #[serde(default)]
     pub audio_device: Option<String>,
+    /// Panels living in their own window (reopened at start-up).
+    #[serde(default)]
+    pub detached: Vec<PaneKind>,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -204,6 +207,7 @@ mod tests {
             favorites: vec!["osc.vco".into()],
             layout: Some(default_layout()),
             audio_device: None,
+            detached: vec![PaneKind::Mixer],
         };
         cfg.save_to(&dir).unwrap();
         assert_eq!(AppConfig::load_from(&dir), cfg);

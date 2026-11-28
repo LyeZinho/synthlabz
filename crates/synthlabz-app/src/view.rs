@@ -6,6 +6,19 @@ use crate::style::*;
 use iced::widget::{button, canvas, column, container, pane_grid, row, space, stack, text};
 use iced::{Alignment, Element, Fill};
 
+/// A panel in its own window: slim header with "Acoplar" + the panel itself.
+pub fn detached(app: &App, window: iced::window::Id, kind: PaneKind) -> Element<'_, Message> {
+    let header = row![
+        text(kind.title()).size(12).color(TEXT_DIM),
+        space::horizontal(),
+        button(text("Acoplar ↙").size(11)).padding([2, 8]).style(ghost).on_press(Message::Dock(window)),
+    ]
+    .align_y(Alignment::Center)
+    .padding([5, 10]);
+    let body = container(pane_body(app, kind)).style(crate::style::pane).width(Fill).height(Fill);
+    container(column![container(header).style(title_bar), body]).style(app_bg).width(Fill).height(Fill).into()
+}
+
 fn pane_body(app: &App, kind: PaneKind) -> Element<'_, Message> {
     match kind {
         PaneKind::Library => crate::drawer::view(app),
@@ -76,6 +89,11 @@ fn title_extra(app: &App, kind: PaneKind) -> Element<'_, Message> {
 pub fn view(app: &App) -> Element<'_, Message> {
     let grid = pane_grid::PaneGrid::new(&app.panes, |pane, kind, maximized| {
         let focused = app.focus == Some(pane);
+        let detach: Element<'_, Message> = if crate::windows::can_detach(*kind) {
+            button(text("↗").size(12)).padding([1, 7]).style(ghost).on_press(Message::Detach(pane)).into()
+        } else {
+            space::horizontal().width(0).into()
+        };
         let toggle_max = if maximized {
             button(text("⤡").size(12)).padding([1, 7]).style(ghost).on_press(Message::PaneRestore)
         } else {
@@ -88,7 +106,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center);
         let bar = pane_grid::TitleBar::new(title)
-            .controls(pane_grid::Controls::new(row![title_extra(app, *kind), toggle_max].spacing(6)))
+            .controls(pane_grid::Controls::new(row![title_extra(app, *kind), detach, toggle_max].spacing(6)))
             .always_show_controls()
             .padding([5, 10])
             .style(title_bar);
