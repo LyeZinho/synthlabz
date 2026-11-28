@@ -759,3 +759,59 @@ fn disabling_the_loop_lets_playback_run_on() {
     run(&mut engine, 400, 3_000_000_000);
     assert!(s.engine_ref().telemetry.beat.load() > 1.5, "free-running past the old loop end");
 }
+
+/// A free-running VCO → output with an automation lane on its level: silent at
+/// beat 0, full at beat 4 (linear).
+fn automated_level() -> (Session, AudioEngine) {
+    use synthlabz_engine::song::{AutoPoint, Curve, PPQ, SongEdit};
+    let (mut s, engine) = setup();
+    let osc = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(osc, 0), inp(o, 0)).unwrap();
+    let synthlabz_engine::song::Outcome::Track(t) =
+        s.edit_song(SongEdit::AddTrack { name: "Auto".into() }).unwrap()
+    else {
+        panic!()
+    };
+    let target = vco_ref(&s, &[], osc, 5);
+    for (tick, value) in [(0, 0.0), (4 * PPQ as u64, 1.0)] {
+        let point = AutoPoint { tick, value, curve: Curve::Linear };
+        s.edit_song(SongEdit::AddPoint { track: t, target: target.clone(), point }).unwrap();
+    }
+    (s, engine)
+}
+
+#[test]
+fn automation_lane_moves_a_parameter_while_playing_and_holds_it_after_stop() {
+    let (mut s, mut engine) = automated_level();
+    run(&mut engine, 4, 0);
+    s.set_playing(true);
+    run(&mut engine, 8, 50_000_000); // let the 5 ms smoothing leave the default level
+    let early = run(&mut engine, 10, 100_000_000); // ≈ beats 0.1–0.2
+    run(&mut engine, 330, 200_000_000); // → ≈ beat 3.6
+    let late = run(&mut engine, 10, 2_000_000_000);
+    assert!(early < 0.35, "starts near silence: {early}");
+    assert!(late > 0.8 * 0.95 * 0.9, "ends near full level: {late}");
+    s.set_playing(false);
+    run(&mut engine, 20, 3_000_000_000);
+    let held = run(&mut engine, 10, 4_000_000_000);
+    assert!(held > 0.6, "stop keeps the last automated value: {held}");
+}
+
+#[test]
+fn locating_reapplies_automation_and_edits_while_playing_are_safe() {
+    use synthlabz_engine::song::SongEdit;
+    let (mut s, mut engine) = automated_level();
+    s.set_playing(true);
+    run(&mut engine, 20, 0);
+    s.locate(0.0);
+    run(&mut engine, 40, 100_000_000);
+    s.locate(3.9);
+    run(&mut engine, 40, 400_000_000);
+    assert!(run(&mut engine, 10, 900_000_000) > 0.5, "jumped near the end: value re-applied");
+    // Undoing the lane while playing swaps the snapshot without allocating.
+    assert!(s.undo().unwrap());
+    run(&mut engine, 20, 1_500_000_000);
+    s.edit_song(SongEdit::SetLoop(None)).unwrap();
+    run(&mut engine, 20, 2_000_000_000);
+}

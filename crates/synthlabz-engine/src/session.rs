@@ -459,6 +459,9 @@ impl Session {
         if !self.bindings.is_empty() {
             self.sync_bindings();
         }
+        if self.song.tracks.iter().any(|t| !t.automation.is_empty()) {
+            self.sync_song();
+        }
         self.tick();
         Ok(())
     }
@@ -630,7 +633,13 @@ impl Session {
     /// Bumps the version and sends the recompiled song to the engine.
     fn song_changed(&mut self) {
         self.song_version += 1;
-        let snapshot = crate::sequencer::compile_song(&self.song);
+        self.sync_song();
+    }
+
+    /// Recompiles the song against the current patch (lanes resolve to slots)
+    /// and queues it.
+    fn sync_song(&mut self) {
+        let snapshot = crate::sequencer::compile_song(&self.song, &self.graph);
         self.queue(Command::SetSong(Box::new(snapshot)));
         self.queue(Command::SetLoop(self.song.active_loop_beats()));
         self.tick();

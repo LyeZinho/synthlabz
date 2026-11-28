@@ -103,16 +103,31 @@ pub(crate) fn compile(graph: &Graph, bindings: &[MidiBinding]) -> BindingTable {
     bindings
         .iter()
         .filter_map(|b| {
-            let (_, desc) = resolve(graph, &b.target)?;
-            let (slot, inner) = match b.target.path.as_slice() {
-                [] => (b.target.node.0, NO_INNER),
-                [container] => (container.0, b.target.node.0),
-                _ => return None,
-            };
-            Some(RtBinding { source: b.source, slot, inner, param: b.target.param, desc })
+            let t = rt_target(graph, &b.target)?;
+            Some(RtBinding { source: b.source, slot: t.slot, inner: t.inner, param: t.param, desc: t.desc })
         })
         .take(MAX_BINDINGS)
         .collect()
+}
+
+/// A parameter resolved to engine slots: shared by MIDI Learn and automation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RtTarget {
+    pub(crate) slot: u32,
+    pub(crate) inner: u32,
+    pub(crate) param: u16,
+    pub(crate) desc: ParamDesc,
+}
+
+/// Resolves `target` to engine slots, if it still exists in `graph`.
+pub(crate) fn rt_target(graph: &Graph, target: &ParamRef) -> Option<RtTarget> {
+    let (_, desc) = resolve(graph, target)?;
+    let (slot, inner) = match target.path.as_slice() {
+        [] => (target.node.0, NO_INNER),
+        [container] => (container.0, target.node.0),
+        _ => return None,
+    };
+    Some(RtTarget { slot, inner, param: target.param, desc })
 }
 
 #[cfg(test)]
