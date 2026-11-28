@@ -1,0 +1,339 @@
+//! Real-time guarantees of the engine, checked end to end.
+//!
+//! The global allocator aborts the test binary if anything inside
+//! `assert_no_alloc(|| ...)` allocates or frees memory.
+
+use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use synthlabz_engine::engine::{self, AudioEngine, MixerParam, MixerTarget};
+use synthlabz_engine::{EngineConfig, InPort, InTarget, InputEvent, MidiEvent, NodeId, OutPort, Session};
+
+#[global_allocator]
+static ALLOC: AllocDisabler = AllocDisabler;
+
+const SR: f32 = 48_000.0;
+
+fn out(node: NodeId, port: u16) -> OutPort {
+    OutPort { node, port }
+}
+fn inp(node: NodeId, port: u16) -> InPort {
+    InPort { node, target: InTarget::Port(port) }
+}
+fn param(node: NodeId, p: u16) -> InPort {
+    InPort { node, target: InTarget::Param(p) }
+}
+
+fn setup() -> (Session, AudioEngine) {
+    let (handle, engine) = engine::create(EngineConfig::new(SR));
+    (Session::new(handle), engine)
+}
+
+/// Classic subtractive voice: MIDI → CV → VCO → SVF → VCA ← ADSR, LFO on cutoff,
+/// delay + reverb, and an FM feedback loop.
+fn build_voice(s: &mut Session) -> [NodeId; 10] {
+    let midi = s.add_node("midi.in", [0.0, 0.0]).unwrap();
+    let cv = s.add_node("midi.cv", [0.0, 0.0]).unwrap();
+    let vco = s.add_node("osc.vco", [0.0, 0.0]).unwrap();
+    let svf = s.add_node("flt.svf", [0.0, 0.0]).unwrap();
+    let env = s.add_node("env.adsr", [0.0, 0.0]).unwrap();
+    let vca = s.add_node("util.vca", [0.0, 0.0]).unwrap();
+    let lfo = s.add_node("mod.lfo", [0.0, 0.0]).unwrap();
+    let delay = s.add_node("fx.delay", [0.0, 0.0]).unwrap();
+    let verb = s.add_node("fx.reverb", [0.0, 0.0]).unwrap();
+    let output = s.add_node("io.output", [0.0, 0.0]).unwrap();
+    s.connect(out(midi, 0), inp(cv, 0)).unwrap();
+    s.connect(out(cv, 0), inp(vco, 0)).unwrap();
+    s.connect(out(cv, 1), inp(env, 0)).unwrap();
+    s.connect(out(cv, 2), inp(env, 1)).unwrap();
+    s.connect(out(vco, 0), inp(svf, 0)).unwrap();
+    s.connect(out(svf, 0), inp(vca, 0)).unwrap();
+    s.connect(out(env, 0), inp(vca, 1)).unwrap();
+    s.connect(out(lfo, 0), param(svf, 1)).unwrap();
+    s.connect(out(vca, 0), inp(delay, 0)).unwrap();
+    s.connect(out(delay, 0), inp(verb, 0)).unwrap();
+    s.connect(out(verb, 0), inp(output, 0)).unwrap();
+    s.connect(out(verb, 1), inp(output, 1)).unwrap();
+    // Feedback: the VCA output frequency-modulates the oscillator (cycle).
+    s.connect(out(vca, 0), inp(vco, 1)).unwrap();
+    [midi, cv, vco, svf, env, vca, lfo, delay, verb, output]
+}
+
+fn render(engine: &mut AudioEngine, frames: usize, now_ns: u64) -> Vec<f32> {
+    let mut buf = vec![0.0; frames * 2];
+    assert_no_alloc(|| engine.process_at(&mut buf, 2, now_ns));
+    buf
+}
+
+fn peak(buf: &[f32]) -> f32 {
+    buf.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+}
+
+#[test]
+fn callback_never_allocates_across_block_sizes_events_and_plan_swaps() {
+    let (mut s, mut engine) = setup();
+    build_voice(&mut s);
+    assert_eq!(s.feedback_cables().len(), 1, "FM loop resolved with one-block delay");
+
+    let mut t = 0u64;
+    let mut heard = 0.0f32;
+    for (i, &frames) in [64usize, 128, 333, 512, 1024, 2048, 17, 256].iter().cycle().take(400).enumerate() {
+        if i % 20 == 0 {
+            s.engine().keyboard().send(MidiEvent::NoteOn {
+                channel: 0,
+                note: 48 + (i % 24) as u8,
+                velocity: 0.9,
+            });
+        }
+        if i % 20 == 10 {
+            s.engine().keyboard().send(MidiEvent::NoteOff { channel: 0, note: 48 + ((i - 10) % 24) as u8 });
+        }
+        if i % 50 == 25 {
+            // Structural edit while "running": builds a new plan on this thread.
+            let n = s.add_node("osc.noise", [0.0, 0.0]).unwrap();
+            s.remove_node(n).unwrap();
+        }
+        let buf = render(&mut engine, frames, t);
+        assert!(buf.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+        heard = heard.max(peak(&buf));
+        t += (frames as f64 * 1e9 / SR as f64) as u64;
+        s.tick();
+    }
+    assert!(heard > 0.05, "voice should be audible, peak {heard}");
+}
+
+#[test]
+fn events_are_sample_accurate() {
+    let (mut s, mut engine) = setup();
+    let midi = s.add_node("midi.in", [0.0; 2]).unwrap();
+    let cv = s.add_node("midi.cv", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(midi, 0), inp(cv, 0)).unwrap();
+    s.connect(out(cv, 1), inp(o, 0)).unwrap(); // gate straight to the speakers
+    render(&mut engine, 512, 0); // apply plan
+
+    let latency_ns = (512.0 * 1e9 / SR as f64) as u64;
+    let frame_ns = 1e9 / SR as f64;
+    let at = |frame: f64| (frame * frame_ns).ceil() as u64;
+    let kb = s.engine().keyboard();
+    assert!(kb.send_at(InputEvent {
+        time_ns: at(100.0),
+        event: MidiEvent::NoteOn { channel: 0, note: 60, velocity: 1.0 }
+    }));
+    assert!(
+        kb.send_at(InputEvent { time_ns: at(300.0), event: MidiEvent::NoteOff { channel: 0, note: 60 } })
+    );
+
+    let buf = render(&mut engine, 512, latency_ns);
+    let left: Vec<f32> = buf.chunks(2).map(|f| f[0]).collect();
+    let first = left.iter().position(|v| *v > 0.5).unwrap();
+    let last = left.iter().rposition(|v| *v > 0.5).unwrap();
+    assert_eq!(first, 100);
+    assert_eq!(last, 299);
+}
+
+#[test]
+fn future_events_wait_for_their_block() {
+    let (mut s, mut engine) = setup();
+    let midi = s.add_node("midi.in", [0.0; 2]).unwrap();
+    let cv = s.add_node("midi.cv", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(midi, 0), inp(cv, 0)).unwrap();
+    s.connect(out(cv, 1), inp(o, 0)).unwrap();
+    render(&mut engine, 256, 0);
+    let block_ns = (256.0 * 1e9 / SR as f64) as u64;
+    // Event stamped one block in the future relative to the next callback.
+    s.engine().keyboard().send_at(InputEvent {
+        time_ns: 2 * block_ns,
+        event: MidiEvent::NoteOn { channel: 0, note: 60, velocity: 1.0 },
+    });
+    let a = render(&mut engine, 256, block_ns);
+    assert_eq!(peak(&a), 0.0, "not yet");
+    let b = render(&mut engine, 256, 2 * block_ns);
+    assert!(peak(&b) > 0.5, "played in the following block");
+}
+
+#[test]
+fn removed_nodes_are_freed_on_the_ui_thread() {
+    let (mut s, mut engine) = setup();
+    let ids = build_voice(&mut s);
+    render(&mut engine, 64, 0);
+    // io.output never gets a slot step but still has an instance.
+    assert_eq!(engine.live_nodes(), ids.len());
+    s.remove_nodes(&ids[2..6]).unwrap();
+    render(&mut engine, 64, 0);
+    assert_eq!(engine.live_nodes(), ids.len() - 4);
+    assert!(s.engine().collect_garbage() > 4, "nodes and old plans come back for dropping");
+}
+
+#[test]
+fn undo_restores_routing_without_resetting_surviving_nodes() {
+    let (mut s, mut engine) = setup();
+    let osc = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(osc, 0), inp(o, 0)).unwrap();
+    assert!(peak(&render(&mut engine, 512, 0)) > 0.3);
+    s.disconnect(s.graph().cables[0]).unwrap();
+    render(&mut engine, 512, 0);
+    assert_eq!(peak(&render(&mut engine, 512, 0)), 0.0);
+    assert!(s.undo().unwrap());
+    render(&mut engine, 64, 0);
+    assert!(peak(&render(&mut engine, 512, 0)) > 0.3);
+    assert!(s.redo().unwrap());
+    assert!(s.graph().cables.is_empty());
+}
+
+#[test]
+fn mixer_mute_solo_and_pan() {
+    let (mut s, mut engine) = setup();
+    let osc = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let a = s.add_node("io.output", [0.0; 2]).unwrap();
+    let b = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.set_param(b, 0, 2.0).unwrap(); // channel 2
+    s.set_param(osc, 0, 0.0).unwrap(); // sine: no BLEP overshoot
+    s.set_param(osc, 5, 0.3).unwrap(); // stay below the master limiter
+    s.connect(out(osc, 0), inp(a, 0)).unwrap();
+    s.connect(out(osc, 0), inp(b, 0)).unwrap();
+    for _ in 0..4 {
+        render(&mut engine, 512, 0); // let the 5 ms parameter smoothing settle
+    }
+    let both = peak(&render(&mut engine, 512, 0));
+
+    s.set_mixer(MixerTarget::Channel(1), MixerParam::Solo, 1.0);
+    render(&mut engine, 512, 0);
+    let solo = peak(&render(&mut engine, 512, 0));
+    assert!((both - 0.6).abs() < 0.02, "two channels sum: {both}");
+    assert!((solo - 0.3).abs() < 0.02, "solo silences the other channel: {solo}");
+    assert!(engine_meter(&s, 0) < 1e-3 || engine_meter(&s, 0) < engine_meter(&s, 1));
+
+    s.set_mixer(MixerTarget::Channel(1), MixerParam::Solo, 0.0);
+    s.set_mixer(MixerTarget::Channel(0), MixerParam::Mute, 1.0);
+    s.set_mixer(MixerTarget::Channel(1), MixerParam::Pan, -1.0);
+    render(&mut engine, 512, 0);
+    let buf = render(&mut engine, 512, 0);
+    let right: Vec<f32> = buf.chunks(2).map(|f| f[1]).collect();
+    assert_eq!(peak(&right), 0.0, "hard left pan + other channel muted");
+}
+
+fn engine_meter(s: &Session, ch: usize) -> f32 {
+    s.engine_ref().telemetry.channels[ch].get()[0]
+}
+
+#[test]
+fn transport_advances_and_metronome_clicks() {
+    let (mut s, mut engine) = setup();
+    s.set_bpm(120.0);
+    s.set_metronome(true);
+    s.set_playing(true);
+    let buf = render(&mut engine, 24_000 / 2, 0);
+    assert!(peak(&buf) > 0.1, "click on beat 1");
+    let beat = s.engine_ref().telemetry.beat.load();
+    assert!((beat - 0.5).abs() < 1e-6, "beat {beat}");
+    s.set_playing(false);
+    render(&mut engine, 64, 0);
+    assert!(!s.engine_ref().telemetry.playing.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[test]
+fn scope_receives_master_samples() {
+    let (mut s, mut engine) = setup();
+    let osc = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(osc, 0), inp(o, 0)).unwrap();
+    render(&mut engine, 512, 0);
+    let mut scope = Vec::new();
+    s.engine().read_scope(&mut scope);
+    assert_eq!(scope.len(), 512);
+}
+
+/// Two real threads: the audio thread spins on `process` (inside
+/// `assert_no_alloc`) while the UI thread hammers the session with random edits.
+#[test]
+fn concurrent_editing_stress() {
+    let (mut s, mut engine) = setup();
+    let ids = build_voice(&mut s);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let audio = std::thread::spawn(move || {
+        let mut buf = vec![0.0f32; 256 * 2];
+        let mut blocks = 0u64;
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            assert_no_alloc(|| engine.process(&mut buf, 2));
+            assert!(buf.iter().all(|v| v.is_finite()));
+            blocks += 1;
+        }
+        blocks
+    });
+
+    let kinds = ["osc.vco", "flt.svf", "mod.lfo", "fx.delay", "util.vca", "env.adsr", "io.output"];
+    let mut seed = 42u64;
+    let mut rand = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 33) as usize) % n
+    };
+    let mut live: Vec<NodeId> = ids.to_vec();
+    for i in 0..600 {
+        match rand(6) {
+            0 if live.len() < 40 => live.push(s.add_node(kinds[rand(kinds.len())], [0.0; 2]).unwrap()),
+            1 if live.len() > 2 => {
+                let id = live.swap_remove(rand(live.len()));
+                s.remove_node(id).unwrap();
+            }
+            2 | 3 => {
+                let (a, b) = (live[rand(live.len())], live[rand(live.len())]);
+                let (da, db) = (s.graph().descriptor(a).unwrap(), s.graph().descriptor(b).unwrap());
+                if !da.outputs.is_empty() && !db.inputs.is_empty() {
+                    let _ = s
+                        .connect(out(a, rand(da.outputs.len()) as u16), inp(b, rand(db.inputs.len()) as u16));
+                }
+            }
+            4 => {
+                let a = live[rand(live.len())];
+                let n = s.graph().descriptor(a).unwrap().params.len();
+                if n > 0 {
+                    let _ = s.set_param(a, rand(n), (rand(1000) as f32) / 10.0);
+                }
+            }
+            _ => {
+                let _ = s.undo();
+                live.retain(|id| s.graph().nodes.contains_key(id));
+                if live.is_empty() {
+                    live.push(s.add_node("osc.vco", [0.0; 2]).unwrap());
+                }
+            }
+        }
+        if i % 7 == 0 {
+            s.engine().keyboard().send(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 1.0 });
+        }
+        s.tick();
+        std::thread::yield_now();
+    }
+    while s.pending() > 0 {
+        s.tick();
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let blocks = audio.join().expect("audio thread must not panic");
+    assert!(blocks > 0);
+    let v = s.engine_ref().telemetry.plan_version.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(v > 0);
+}
+
+#[test]
+fn rebind_restores_patch_and_mixer_on_a_new_engine() {
+    let (mut s, mut old_engine) = setup();
+    let osc = s.add_node("osc.vco", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(osc, 0), inp(o, 0)).unwrap();
+    s.set_mixer(MixerTarget::Channel(0), MixerParam::Mute, 1.0);
+    render(&mut old_engine, 256, 0);
+
+    let (handle, mut engine) = engine::create(EngineConfig::new(44_100.0));
+    let _old = s.rebind(handle).unwrap();
+    render(&mut engine, 256, 0);
+    assert_eq!(engine.live_nodes(), 2);
+    assert_eq!(peak(&render(&mut engine, 256, 0)), 0.0, "mute survived the rebind");
+    s.set_mixer(MixerTarget::Channel(0), MixerParam::Mute, 0.0);
+    render(&mut engine, 256, 0);
+    assert!(peak(&render(&mut engine, 256, 0)) > 0.3);
+    assert!(s.mix().channels[0].gain == 1.0 && !s.mix().channels[0].mute);
+}

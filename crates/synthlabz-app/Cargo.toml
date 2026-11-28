@@ -1,0 +1,25 @@
+[package]
+name = "synthlabz-app"
+description = "SynthLabz node-driven synth workstation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "synthlabz"
+path = "src/main.rs"
+
+[dependencies]
+synthlabz-engine.workspace = true
+synthlabz-io.workspace = true
+iced.workspace = true
+rfd.workspace = true
+serde.workspace = true
+ron.workspace = true
+assert_no_alloc.workspace = true
+
+[dev-dependencies]
+iced_test = "0.14"
+
+[lints]
+workspace = true
