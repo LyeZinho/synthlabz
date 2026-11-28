@@ -13,6 +13,7 @@ use crate::macros::{self, MACROS};
 use crate::midimap::{self, MAX_BINDINGS, MidiBinding, MidiSource, ParamRef};
 use crate::nodes::container::{BuildError, PARAM_VOICES, VoiceMonitor};
 use crate::nodes::{self, OUTPUT_KIND};
+use crate::song::{Outcome, Song, SongEdit, SongError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -63,6 +64,8 @@ pub enum SessionError {
     Compile(#[from] CompileError),
     #[error(transparent)]
     Build(#[from] BuildError),
+    #[error(transparent)]
+    Song(#[from] SongError),
 }
 
 /// Whether two containers need a fresh processor (inner structure or voice
@@ -82,14 +85,24 @@ fn container_restructured(old: &Node, new: &Node) -> bool {
     }
 }
 
+/// One entry of the shared undo / redo history: the state before an edit of
+/// either the patch or the song.
+enum Revision {
+    Graph(Graph),
+    Song(Song),
+}
+
 pub struct Session {
     graph: Graph,
+    song: Song,
+    /// Bumped on every song change (snapshot recompiles key off it).
+    song_version: u64,
     engine: EngineHandle,
     pending: VecDeque<Command>,
     version: u64,
     feedback_cables: Vec<Cable>,
-    undo: Vec<Graph>,
-    redo: Vec<Graph>,
+    undo: Vec<Revision>,
+    redo: Vec<Revision>,
     mix: MixState,
     playing: bool,
     /// Path of container ids the editor is currently inside (empty = top level).
@@ -102,6 +115,8 @@ impl Session {
     pub fn new(engine: EngineHandle) -> Self {
         Self {
             graph: Graph::new(),
+            song: Song::default(),
+            song_version: 0,
             engine,
             pending: VecDeque::new(),
             version: 0,
@@ -463,11 +478,7 @@ impl Session {
         let out = f(scoped)?;
         let prev = self.graph.clone();
         self.commit(next)?;
-        self.undo.push(prev);
-        if self.undo.len() > HISTORY_LIMIT {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        self.record(Revision::Graph(prev));
         Ok(out)
     }
 
@@ -569,10 +580,72 @@ impl Session {
 
     /// Records the current graph for undo (start of a knob drag or node move).
     pub fn checkpoint(&mut self) {
-        self.undo.push(self.graph.clone());
+        self.record(Revision::Graph(self.graph.clone()));
+    }
+
+    /// Pushes the state before an edit onto the shared history.
+    fn record(&mut self, revision: Revision) {
+        self.undo.push(revision);
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
         }
+        self.redo.clear();
+    }
+
+    /// Restores `revision` and returns the state it replaced (for the
+    /// opposite stack).
+    fn restore(&mut self, revision: Revision) -> Result<Revision, SessionError> {
+        Ok(match revision {
+            Revision::Graph(g) => {
+                let current = self.graph.clone();
+                self.commit(g)?;
+                Revision::Graph(current)
+            }
+            Revision::Song(s) => Revision::Song(self.replace_song(s)),
+        })
+    }
+
+    // ---- song (sequencer) --------------------------------------------------
+
+    pub fn song(&self) -> &Song {
+        &self.song
+    }
+
+    pub fn song_version(&self) -> u64 {
+        self.song_version
+    }
+
+    fn replace_song(&mut self, song: Song) -> Song {
+        self.song_version += 1;
+        std::mem::replace(&mut self.song, song)
+    }
+
+    /// Applies one song edit as its own undo step.
+    pub fn edit_song(&mut self, edit: SongEdit) -> Result<Outcome, SessionError> {
+        let prev = self.song.clone();
+        let out = self.edit_song_untracked(edit)?;
+        self.record(Revision::Song(prev));
+        Ok(out)
+    }
+
+    /// Applies a song edit without a history entry (continuous gestures, after
+    /// [`song_checkpoint`](Self::song_checkpoint)).
+    pub fn edit_song_untracked(&mut self, edit: SongEdit) -> Result<Outcome, SessionError> {
+        let out = self.song.apply(edit)?;
+        self.song_version += 1;
+        Ok(out)
+    }
+
+    /// Records the current song for undo (start of a note / clip drag).
+    pub fn song_checkpoint(&mut self) {
+        self.record(Revision::Song(self.song.clone()));
+    }
+
+    /// Replaces the whole song (project open / new). Clears history.
+    pub fn load_song(&mut self, mut song: Song) {
+        song.sanitize();
+        self.replace_song(song);
+        self.undo.clear();
         self.redo.clear();
     }
 
@@ -642,16 +715,14 @@ impl Session {
 
     pub fn undo(&mut self) -> Result<bool, SessionError> {
         let Some(prev) = self.undo.pop() else { return Ok(false) };
-        let current = self.graph.clone();
-        self.commit(prev)?;
+        let current = self.restore(prev)?;
         self.redo.push(current);
         Ok(true)
     }
 
     pub fn redo(&mut self) -> Result<bool, SessionError> {
         let Some(next) = self.redo.pop() else { return Ok(false) };
-        let current = self.graph.clone();
-        self.commit(next)?;
+        let current = self.restore(next)?;
         self.undo.push(current);
         Ok(true)
     }
