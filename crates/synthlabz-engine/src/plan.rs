@@ -33,9 +33,44 @@ pub enum Step {
         params: Span,
         /// One modulation source per parameter (`NO_BUF` when unmodulated).
         mods: Span,
-        /// Whether the node's MIDI input is patched (it then receives the events).
-        midi: bool,
+        /// Which event streams reach the node's MIDI input.
+        midi: MidiRoutes,
     },
+}
+
+/// Set of MIDI event streams: bit 0 = live input (controller, QWERTY, a
+/// container's voice events), bit `1 + n` = sequencer track slot `n`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MidiRoutes(pub u32);
+
+impl MidiRoutes {
+    pub const NONE: Self = Self(0);
+    pub const LIVE: Self = Self(1);
+    /// Number of streams (live + one per track).
+    pub const STREAMS: usize = 1 + crate::song::MAX_TRACKS;
+
+    /// Route of sequencer track slot `slot` (clamped to the valid range).
+    pub const fn track(slot: usize) -> Self {
+        let s = if slot < crate::song::MAX_TRACKS { slot } else { crate::song::MAX_TRACKS - 1 };
+        Self(1 << (1 + s))
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0 && !other.is_empty()
+    }
+
+    /// Stream indices in this set.
+    pub fn streams(self) -> impl Iterator<Item = usize> {
+        (0..Self::STREAMS).filter(move |i| self.0 & (1 << i) != 0)
+    }
 }
 
 /// Stereo signal delivered to a mixer channel by an Output node.

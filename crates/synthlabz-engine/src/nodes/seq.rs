@@ -7,6 +7,22 @@ use crate::types::{Category, NodeDescriptor, ParamDesc, PortDesc, SignalType};
 pub const DIVISIONS: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/16", "1/32"];
 const DIVISION_BEATS: [f64; 6] = [4.0, 2.0, 1.0, 0.5, 0.25, 0.125];
 
+pub const TRACK_KIND: &str = "seq.track";
+
+/// Notes of one sequencer track. Its processor does nothing: the engine routes
+/// the track's events to whatever this node is cabled into.
+pub const TRACK: NodeDescriptor = NodeDescriptor {
+    id: TRACK_KIND,
+    name: "Track In",
+    category: Category::Midi,
+    description: "Notes and controllers of one sequencer track (pick the track number). Cable it into an \
+                  instrument's MIDI input.",
+    inputs: &[],
+    outputs: &[PortDesc::new("midi", SignalType::Midi)],
+    params: &[ParamDesc::stepped("track", 1.0, crate::song::MAX_TRACKS as f32, 1.0)],
+    factory: |_| Box::new(super::container::Silent),
+};
+
 pub const CLOCK: NodeDescriptor = NodeDescriptor {
     id: "seq.clock",
     name: "Clock",

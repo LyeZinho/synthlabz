@@ -578,3 +578,57 @@ fn macro_ranges_and_midi_learn_compose_in_real_time() {
     assert!(s.mirror_midi(&cc(21, 1.0)));
     assert_eq!(s.graph().scope(&[poly]).unwrap().nodes[&vca].params[0], 0.0, "mirror follows the macro");
 }
+
+/// Poly container fed by `source` (a "midi.in" or a "seq.track") → output.
+fn instrument_on(s: &mut Session, source: &str) -> (NodeId, NodeId) {
+    let src = s.add_node(source, [0.0; 2]).unwrap();
+    let poly = s.add_node("sys.container", [0.0; 2]).unwrap();
+    let o = s.add_node("io.output", [0.0; 2]).unwrap();
+    s.connect(out(src, 0), inp(poly, 0)).unwrap();
+    s.connect(out(poly, 0), inp(o, 0)).unwrap();
+    (src, poly)
+}
+
+fn play_live_note(s: &mut Session, engine: &mut AudioEngine) -> f32 {
+    render(engine, 256, 0);
+    s.engine().keyboard().send(MidiEvent::NoteOn { channel: 0, note: 60, velocity: 1.0 });
+    let mut p = 0.0f32;
+    for i in 0..12 {
+        p = p.max(peak(&render(engine, 256, i * 5_333_333)));
+    }
+    p
+}
+
+#[test]
+fn track_in_isolates_its_instrument_from_live_input() {
+    let (mut s, mut engine) = setup();
+    instrument_on(&mut s, "seq.track");
+    assert!(play_live_note(&mut s, &mut engine) < 1e-4, "live notes do not reach a track's instrument");
+
+    let (mut s, mut engine) = setup();
+    instrument_on(&mut s, "midi.in");
+    assert!(play_live_note(&mut s, &mut engine) > 0.01, "MIDI In still plays as before");
+}
+
+#[test]
+fn an_instrument_on_both_live_and_a_track_hears_live_notes() {
+    let (mut s, mut engine) = setup();
+    let (_, poly) = instrument_on(&mut s, "seq.track");
+    let live = s.add_node("midi.in", [0.0; 2]).unwrap();
+    s.connect(out(live, 0), inp(poly, 0)).unwrap();
+    assert!(play_live_note(&mut s, &mut engine) > 0.01, "merged streams, no allocation");
+}
+
+#[test]
+fn track_number_is_routing_not_learnable() {
+    let (mut s, mut engine) = setup();
+    let (track, _) = instrument_on(&mut s, "seq.track");
+    let v = s.plan_version();
+    s.set_param(track, 0, 5.0).unwrap();
+    assert!(s.plan_version() > v, "changing the track recompiles the plan");
+    render(&mut engine, 256, 0);
+    let kind = s.graph().nodes[&track].kind.clone();
+    let target = ParamRef { path: vec![], node: track, kind, param: 0 };
+    assert!(s.bind(MidiSource::Cc { channel: 0, controller: 3 }, target).is_err());
+    assert!(s.add_node("seq.track", [0.0; 2]).is_ok());
+}

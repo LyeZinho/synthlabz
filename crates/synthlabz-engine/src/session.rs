@@ -12,7 +12,7 @@ use crate::graph::{Cable, Graph, GraphError, InPort, Node, NodeId, OutPort};
 use crate::macros::{self, MACROS};
 use crate::midimap::{self, MAX_BINDINGS, MidiBinding, MidiSource, ParamRef};
 use crate::nodes::container::{BuildError, PARAM_VOICES, VoiceMonitor};
-use crate::nodes::{self, OUTPUT_KIND};
+use crate::nodes::{self, Restructure};
 use crate::song::{Outcome, Song, SongEdit, SongError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -348,6 +348,11 @@ impl Session {
         self.pending.len()
     }
 
+    /// Version of the last compiled plan (bumped on every recompile).
+    pub fn plan_version(&self) -> u64 {
+        self.version
+    }
+
     fn queue(&mut self, cmd: Command) {
         self.pending.push_back(cmd);
     }
@@ -664,24 +669,24 @@ impl Session {
             self.tick();
             return Ok(v);
         }
-        let node = self.graph.nodes.get(&id);
-        let is_output = node.is_some_and(|n| n.kind == OUTPUT_KIND);
-        let restructure = node.is_some_and(|n| n.is_container() && param == PARAM_VOICES);
+        let kind = self.graph.nodes.get(&id).map(|n| n.kind.clone()).unwrap_or_default();
         let v = self.graph.set_param(id, param, value)?;
         if let Some(n) = self.graph.nodes.get_mut(&id).filter(|n| n.is_container() && param < MACROS) {
             macros::mirror(n);
         }
-        if restructure {
-            let node = self.graph.nodes[&id].clone();
-            let monitor = Arc::new(VoiceMonitor::default());
-            let inst = instantiate(&node, self.engine.sample_rate(), Some(monitor.clone()))?;
-            self.monitors.insert(id, monitor);
-            self.queue(Command::InsertNode { slot: id.0, node: Box::new(inst) });
-        } else if is_output {
-            let compiled = self.compile(&self.graph.clone())?;
-            self.queue(Command::SwapPlan(Box::new(compiled.plan)));
-        } else {
-            self.queue(Command::SetParam { slot: id.0, param: param as u16, value: v });
+        match nodes::restructures(&kind, param) {
+            Some(Restructure::Instance) => {
+                let node = self.graph.nodes[&id].clone();
+                let monitor = Arc::new(VoiceMonitor::default());
+                let inst = instantiate(&node, self.engine.sample_rate(), Some(monitor.clone()))?;
+                self.monitors.insert(id, monitor);
+                self.queue(Command::InsertNode { slot: id.0, node: Box::new(inst) });
+            }
+            Some(Restructure::Plan) => {
+                let compiled = self.compile(&self.graph.clone())?;
+                self.queue(Command::SwapPlan(Box::new(compiled.plan)));
+            }
+            None => self.queue(Command::SetParam { slot: id.0, param: param as u16, value: v }),
         }
         self.tick();
         Ok(v)

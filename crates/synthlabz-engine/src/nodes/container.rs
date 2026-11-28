@@ -434,10 +434,12 @@ impl Processor for Container {
                 }
             }
 
+            // Inside a voice everything MIDI is the voice's own (live) stream.
             run_plan(
                 &mut voice.plan,
                 &mut voice.nodes,
-                &voice.events,
+                std::slice::from_ref(&voice.events),
+                &mut Vec::new(),
                 ctx.transport,
                 ctx.sample_rate,
                 frames,

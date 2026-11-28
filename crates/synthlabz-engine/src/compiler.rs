@@ -2,7 +2,19 @@
 //! assignment. Runs on the UI thread whenever the patch structure changes.
 
 use crate::graph::{Graph, InPort, InTarget, NodeId, OutPort};
-use crate::nodes::{INPUTS_KIND, OUTPUT_KIND, SUB_OUTPUT_KIND, VOICE_KIND};
+use crate::nodes::{INPUTS_KIND, OUTPUT_KIND, SUB_OUTPUT_KIND, TRACK_KIND, VOICE_KIND};
+use crate::plan::MidiRoutes;
+
+/// Event stream produced by a MIDI source node: a sequencer track's own stream,
+/// otherwise the live input (MIDI In, a container's Sub Inputs).
+fn route_of(source: &crate::graph::Node) -> MidiRoutes {
+    match source.kind.as_str() {
+        TRACK_KIND => {
+            MidiRoutes::track(source.params.first().map_or(0, |t| (t.round() as usize).saturating_sub(1)))
+        }
+        _ => MidiRoutes::LIVE,
+    }
+}
 use crate::plan::{NO_BUF, OutputTap, Plan, Span, Step, ZERO_BUF};
 use crate::{MAX_BLOCK, MAX_PORTS, MIXER_CHANNELS};
 use std::cmp::Reverse;
@@ -217,12 +229,14 @@ pub fn compile(graph: &Graph, version: u64) -> Result<Compiled, CompileError> {
         }
 
         // Voice In always receives the (per-voice) events.
-        let mut midi = desc.id == VOICE_KIND;
+        let mut midi = if desc.id == VOICE_KIND { MidiRoutes::LIVE } else { MidiRoutes::NONE };
         let mut inputs = Vec::with_capacity(desc.inputs.len());
         for (i, port) in desc.inputs.iter().enumerate() {
             let to = InPort { node: id, target: InTarget::Port(i as u16) };
             if !port.ty.has_buffer() {
-                midi |= sources.contains_key(&to);
+                for &c in sources.get(&to).into_iter().flatten() {
+                    midi = midi.union(route_of(&graph.nodes[&cables[c].from.node]));
+                }
                 inputs.push(ZERO_BUF);
                 continue;
             }
@@ -389,13 +403,38 @@ mod tests {
         let mut g = Graph::new();
         let m = g.add_node("midi.in", [0.0; 2]).unwrap();
         let cv = g.add_node("midi.cv", [0.0; 2]).unwrap();
-        let c = compile(&g, 1).unwrap();
-        assert!(c.plan.steps().iter().all(|s| !matches!(s, Step::Node { midi: true, .. })));
+        let routes = |g: &Graph, n: NodeId| {
+            compile(g, 1).unwrap().plan.steps().iter().find_map(|s| match s {
+                Step::Node { slot, midi, .. } if *slot == n.0 => Some(*midi),
+                _ => None,
+            })
+        };
+        assert_eq!(routes(&g, cv), Some(MidiRoutes::NONE));
         g.connect(out(m, 0), inp(cv, 0)).unwrap();
+        assert_eq!(routes(&g, cv), Some(MidiRoutes::LIVE));
+    }
+
+    #[test]
+    fn track_in_routes_its_own_stream() {
+        let mut g = Graph::new();
+        let m = g.add_node("midi.in", [0.0; 2]).unwrap();
+        let t3 = g.add_node("seq.track", [0.0; 2]).unwrap();
+        let a = g.add_node("midi.cv", [0.0; 2]).unwrap();
+        let b = g.add_node("midi.cv", [0.0; 2]).unwrap();
+        g.set_param(t3, 0, 3.0).unwrap();
+        g.connect(out(t3, 0), inp(a, 0)).unwrap();
+        g.connect(out(t3, 0), inp(b, 0)).unwrap();
+        g.connect(out(m, 0), inp(b, 0)).unwrap();
         let c = compile(&g, 1).unwrap();
-        assert!(
-            c.plan.steps().iter().any(|s| matches!(s, Step::Node { slot, midi: true, .. } if *slot == cv.0))
-        );
+        let midi = |n: NodeId| {
+            c.plan.steps().iter().find_map(|s| match s {
+                Step::Node { slot, midi, .. } if *slot == n.0 => Some(*midi),
+                _ => None,
+            })
+        };
+        assert_eq!(midi(a), Some(MidiRoutes::track(2)));
+        assert_eq!(midi(b), Some(MidiRoutes::track(2).union(MidiRoutes::LIVE)));
+        assert_eq!(MidiRoutes::track(2).union(MidiRoutes::LIVE).streams().collect::<Vec<_>>(), vec![0, 3]);
     }
 
     #[test]
