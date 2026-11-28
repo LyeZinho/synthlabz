@@ -130,6 +130,21 @@ pub enum Message {
     Unlearn(NodeId, u16),
     /// A message from a hardware controller (already applied by the engine).
     MidiInput(MidiEvent),
+    // container macros
+    AssignMacro {
+        container: NodeId,
+        index: Option<usize>,
+        inner: NodeId,
+        param: u16,
+    },
+    RenameMacro(NodeId, usize, String),
+    MacroRange {
+        container: NodeId,
+        index: usize,
+        target: usize,
+        lo: f32,
+        hi: f32,
+    },
     // mixer
     Mixer(MixerTarget, MixerParam, f32),
     QuickInsert(u8, &'static str),
@@ -356,6 +371,19 @@ impl App {
     pub fn learning_in_scope(&self) -> Option<(NodeId, u16)> {
         let t = self.learning.as_ref().filter(|t| t.path == self.session.scope())?;
         Some((t.node, t.param))
+    }
+
+    /// The container being edited (top-level node), if inside one.
+    pub fn open_container(&self) -> Option<(NodeId, &synthlabz_engine::Node)> {
+        let id = *self.session.scope().first()?;
+        Some((id, self.session.graph().nodes.get(&id)?))
+    }
+
+    /// `((node, param), macro index)` of macro-driven knobs in the open container.
+    pub fn macro_marks(&self) -> Vec<((NodeId, u16), u8)> {
+        let Some((_, c)) = self.open_container() else { return Vec::new() };
+        let indexed = c.macros.iter().enumerate();
+        indexed.flat_map(|(i, m)| m.targets.iter().map(move |t| ((t.node, t.param), i as u8))).collect()
     }
 
     pub fn project(&self) -> Project {
@@ -638,6 +666,18 @@ impl App {
                 }
             }
             Message::MidiInput(event) => self.on_midi_input(event),
+            Message::AssignMacro { container, index, inner, param } => {
+                let r = self.session.assign_macro(container, index, inner, param);
+                self.report(r);
+            }
+            Message::RenameMacro(container, index, name) => {
+                self.session.set_macro_name(container, index, &name);
+                self.dirty = true;
+            }
+            Message::MacroRange { container, index, target, lo, hi } => {
+                self.session.set_macro_range(container, index, target, lo, hi);
+                self.dirty = true;
+            }
             Message::Mixer(target, param, value) => {
                 self.session.set_mixer(target, param, value);
                 self.dirty = true;
@@ -1155,5 +1195,57 @@ mod tests {
         assert_eq!(back.midi, project.midi);
         let _ = app.update(Message::NewProject);
         assert!(app.session.midi_bindings().is_empty());
+    }
+
+    #[test]
+    fn macros_are_assigned_renamed_and_ranged_from_the_ui() {
+        let (mut app, _engine) = app();
+        let poly = poly_id(&app);
+        let _ = app.update(Message::OpenContainer(poly));
+        let vco = *app.session.scoped_graph().nodes.iter().find(|(_, n)| n.kind == "osc.vco").unwrap().0;
+        let _ = app.update(Message::AssignMacro { container: poly, index: Some(2), inner: vco, param: 2 });
+        assert_eq!(app.macro_marks(), vec![((vco, 2), 2)]);
+        let _ = app.update(Message::RenameMacro(poly, 2, "Detune".into()));
+        let _ = app.update(Message::MacroRange { container: poly, index: 2, target: 0, lo: 0.5, hi: 0.6 });
+        let c = &app.session.graph().nodes[&poly];
+        assert_eq!(synthlabz_engine::macros::macro_name(c, 2), Some("Detune"));
+        assert_eq!((c.macros[2].targets[0].lo, c.macros[2].targets[0].hi), (0.5, 0.6));
+        // Outside, turning the macro moves the inner knob within its range.
+        let _ = app.update(Message::ExitScope(0));
+        let _ = app.update(Message::InspectorParam(poly, 2, 1.0));
+        let tune = app.session.graph().scope(&[poly]).unwrap().nodes[&vco].params[2];
+        let desc = synthlabz_engine::nodes::find("osc.vco").unwrap().params[2];
+        assert!((tune - desc.from_norm(0.6)).abs() < 1e-4);
+        // Saved with the project.
+        let back = Project::from_ron(&app.project().to_ron().unwrap()).unwrap();
+        assert_eq!(back.graph.nodes[&poly].macros, app.session.graph().nodes[&poly].macros);
+        let _ = app.update(ctrl(Code::KeyZ));
+    }
+
+    #[test]
+    fn macros_view_renders_headless() {
+        let (mut app, _engine) = app();
+        let poly = poly_id(&app);
+        let _ = app.update(Message::OpenContainer(poly));
+        let g = app.session.scoped_graph();
+        let flt = *g.nodes.iter().find(|(_, n)| n.kind == "flt.svf").unwrap().0;
+        let vca = *g.nodes.iter().find(|(_, n)| n.kind == "util.vca").unwrap().0;
+        let _ = app.update(Message::AssignMacro { container: poly, index: Some(1), inner: flt, param: 2 });
+        let _ = app.update(Message::AssignMacro { container: poly, index: Some(0), inner: vca, param: 0 });
+        let _ = app.update(Message::RenameMacro(poly, 0, "Volume".into()));
+        let _ = app.update(Message::RenameMacro(poly, 1, "Ressonância".into()));
+        app.selection = [flt].into();
+        let shot = |app: &App, name: &str| {
+            let mut sim =
+                iced_test::simulator::Simulator::with_size(Default::default(), (1600.0, 1000.0), app.view());
+            let snap = sim.snapshot(&app.theme()).expect("snapshot");
+            let dir = std::env::temp_dir().join("synthlabz_snapshots_macros");
+            snap.matches_image(dir.join(name)).expect("write snapshot");
+        };
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("synthlabz_snapshots_macros"));
+        shot(&app, "inside.png");
+        let _ = app.update(Message::ExitScope(0));
+        app.selection = [poly].into();
+        shot(&app, "outside.png");
     }
 }

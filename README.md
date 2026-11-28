@@ -102,7 +102,9 @@ Projetos são ficheiros `.slz` (RON) com o patch, mixer, BPM e câmara.
   - [x] MIDI Learn — botão direito num knob (ou no slider do inspector) e mover um controlo;
         CC / pitch bend / pressure → qualquer parâmetro, também dentro de containers. Aplicado
         na thread de áudio (precisão de bloco, funciona com a janela minimizada); guardado no `.slz`
-  - [ ] Macros com nome: expor knobs internos escolhidos no node do sub-patch
+  - [x] Macros com nome — dentro do container, cada parâmetro escolhe a macro (1–4) que o controla;
+        cada macro tem nome e um intervalo de/até por alvo (pode ser invertido). Aplicadas na thread
+        de áudio, por isso seguem cabos CV/LFO, MIDI Learn e (no futuro) automação
   - [ ] Janelas destacáveis (`iced::window`)
 - [ ] Fase 3 — Sequencer / Piano Roll, gravação de automação
 - [ ] Fase 4 — Performance view, editor de samples/wavetables, SIMD nos nodes mais pesados

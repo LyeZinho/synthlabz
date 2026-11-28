@@ -21,6 +21,7 @@ pub mod engine;
 pub mod event;
 pub mod graph;
 pub mod grouping;
+pub mod macros;
 pub mod midimap;
 pub mod nodes;
 pub mod param;

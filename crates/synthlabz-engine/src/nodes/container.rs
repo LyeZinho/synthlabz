@@ -20,6 +20,7 @@ use crate::compiler::{self, CompileError};
 use crate::engine::{NodeInstance, run_plan};
 use crate::event::{MidiEvent, TimedEvent};
 use crate::graph::{Graph, InPort, InTarget, OutPort};
+use crate::macros::MacroTable;
 use crate::plan::Plan;
 use crate::processor::{ProcessCtx, Processor};
 use crate::types::{Category, NodeDescriptor, ParamDesc, PortDesc, SignalType};
@@ -33,7 +34,7 @@ pub const INPUTS_KIND: &str = "sub.inputs";
 pub const SUB_OUTPUT_KIND: &str = "sub.output";
 
 pub const MAX_VOICES: usize = 16;
-pub const MACROS: usize = 4;
+pub use crate::macros::MACROS;
 /// Parameter indices of the container node.
 pub const PARAM_VOICES: usize = 4;
 pub const PARAM_LEVEL: usize = 5;
@@ -197,6 +198,20 @@ pub struct Container {
     /// Notes currently held (mono mode sleep detection).
     held: [bool; 128],
     monitor: Arc<VoiceMonitor>,
+    macros: MacroTable,
+}
+
+/// Sets inner parameter `param` of node `inner` in every voice. Sleeping voices
+/// do not advance their smoothing, so they are snapped to the new value.
+fn apply_inner(voices: &mut [Voice], inner: u32, param: u16, value: f32) {
+    for v in voices.iter_mut() {
+        let Some(Some(n)) = v.nodes.get_mut(inner as usize) else { continue };
+        if v.asleep {
+            n.set_param_now(param as usize, value);
+        } else {
+            n.set_param(param as usize, value);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -214,6 +229,7 @@ impl Container {
         voices: usize,
         sample_rate: f32,
         monitor: Arc<VoiceMonitor>,
+        macros: MacroTable,
     ) -> Result<Self, BuildError> {
         if inner.nodes.values().any(|n| n.kind == CONTAINER_KIND) {
             return Err(BuildError::Nested);
@@ -246,7 +262,16 @@ impl Container {
             })
             .collect::<Vec<_>>();
         monitor.voices.store(voices.len() as u8, Ordering::Relaxed);
-        Ok(Self { voices, clock: 0, bend: 0.0, modwheel: 0.0, pressure: 0.0, held: [false; 128], monitor })
+        Ok(Self {
+            voices,
+            clock: 0,
+            bend: 0.0,
+            modwheel: 0.0,
+            pressure: 0.0,
+            held: [false; 128],
+            monitor,
+            macros,
+        })
     }
 
     pub fn voice_count(&self) -> usize {
@@ -376,6 +401,15 @@ impl Processor for Container {
             o[..frames].fill(0.0);
         }
         self.distribute(ctx.events);
+        // Macros: block-rate, only when the (smoothed / modulated) knob moved.
+        for m in self.macros.iter_mut() {
+            let x = params.get(m.index as usize).and_then(|p| p.get(frames.saturating_sub(1))).copied();
+            let x = x.unwrap_or(0.0);
+            if x != m.last {
+                m.last = x;
+                apply_inner(&mut self.voices, m.inner, m.param, m.value(x));
+            }
+        }
         let mono = self.voices.len() == 1;
         let mono_held = mono && self.held.iter().any(|h| *h);
 
@@ -455,17 +489,11 @@ impl Processor for Container {
     }
 
     fn set_inner_param(&mut self, inner: u32, param: u16, value: f32) {
-        for v in self.voices.iter_mut() {
-            if let Some(Some(n)) = v.nodes.get_mut(inner as usize) {
-                // Sleeping voices do not advance their smoothing; snap them so they
-                // wake up with the new value.
-                if v.asleep {
-                    n.set_param_now(param as usize, value);
-                } else {
-                    n.set_param(param as usize, value);
-                }
-            }
-        }
+        apply_inner(&mut self.voices, inner, param, value);
+    }
+
+    fn swap_macros(&mut self, table: MacroTable) -> MacroTable {
+        std::mem::replace(&mut self.macros, table)
     }
 }
 
@@ -492,7 +520,7 @@ mod tests {
     impl Rig {
         fn new(voices: usize) -> Self {
             let monitor = Arc::new(VoiceMonitor::default());
-            let c = Container::build(&default_subgraph(), voices, SR, monitor.clone()).unwrap();
+            let c = Container::build(&default_subgraph(), voices, SR, monitor.clone(), Box::new([])).unwrap();
             Self { c, monitor }
         }
 
@@ -606,6 +634,9 @@ mod tests {
     fn nested_containers_are_rejected() {
         let mut g = Graph::new();
         g.add_node(CONTAINER_KIND, [0.0, 0.0]).unwrap();
-        assert!(matches!(Container::build(&g, 2, SR, Default::default()), Err(BuildError::Nested)));
+        assert!(matches!(
+            Container::build(&g, 2, SR, Default::default(), Box::new([])),
+            Err(BuildError::Nested)
+        ));
     }
 }

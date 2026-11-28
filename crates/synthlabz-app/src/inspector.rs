@@ -3,9 +3,11 @@
 use crate::app::{App, Message};
 use crate::style::*;
 use iced::widget::{
-    Column, button, column, container, mouse_area, row, rule, scrollable, slider, space, text, text_input,
+    Column, button, column, container, mouse_area, pick_list, row, rule, scrollable, slider, space, text,
+    text_input,
 };
 use iced::{Alignment, Element, Fill};
+use synthlabz_engine::macros::{self, MACROS};
 use synthlabz_engine::{Graph, InPort, InTarget, NodeId};
 
 fn node_name(graph: &Graph, id: NodeId) -> String {
@@ -28,6 +30,111 @@ fn midi_badge(app: &App, id: NodeId, param: u16) -> Element<'_, Message> {
         (false, None) => ("MIDI".to_string(), TEXT_FAINT, Message::Learn(id, param)),
     };
     button(text(label).size(10).color(color)).padding([0, 5]).style(ghost).on_press(msg).into()
+}
+
+/// Entry of the per-parameter macro picker.
+#[derive(Debug, Clone, PartialEq)]
+struct MacroChoice {
+    index: Option<usize>,
+    label: String,
+}
+
+impl std::fmt::Display for MacroChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+fn macro_label(container: &synthlabz_engine::Node, i: usize) -> String {
+    macros::macro_name(container, i).map_or_else(|| format!("Macro {}", i + 1), str::to_string)
+}
+
+/// Inside a container: which macro drives inner `id.param`.
+fn macro_picker(app: &App, id: NodeId, param: u16) -> Option<Element<'_, Message>> {
+    let (cid, c) = app.open_container()?;
+    let none = MacroChoice { index: None, label: "sem macro".into() };
+    let choices: Vec<MacroChoice> = std::iter::once(none.clone())
+        .chain((0..MACROS).map(|i| MacroChoice { index: Some(i), label: macro_label(c, i) }))
+        .collect();
+    let current = macros::macro_of(c, id, param);
+    let selected = choices.iter().find(|m| m.index == current).cloned().unwrap_or(none);
+    let picker = pick_list(choices, Some(selected), move |m: MacroChoice| Message::AssignMacro {
+        container: cid,
+        index: m.index,
+        inner: id,
+        param,
+    })
+    .text_size(10)
+    .padding([1, 6]);
+    Some(picker.into())
+}
+
+/// Name field and targets (with their ranges) of each macro of a container.
+fn macros_panel(app: &App, id: NodeId) -> Element<'_, Message> {
+    let Some(c) = app.session.graph().nodes.get(&id) else { return space::vertical().height(0).into() };
+    let inner = c.subgraph.as_deref();
+    let mut col = Column::new().spacing(8).push(text("MACROS").size(11).color(TEXT_FAINT));
+    for i in 0..MACROS {
+        let name = c.macros.get(i).map(|m| m.name.clone()).unwrap_or_default();
+        let field = text_input(&format!("Macro {}", i + 1), &name)
+            .on_input(move |s| Message::RenameMacro(id, i, s))
+            .size(12)
+            .padding([4, 8])
+            .style(input);
+        let mut block = column![field].spacing(4);
+        let targets = c.macros.get(i).map(|m| m.targets.as_slice()).unwrap_or_default();
+        for (t_idx, t) in targets.iter().enumerate() {
+            let pname = inner
+                .and_then(|g| g.descriptor(t.node).ok())
+                .and_then(|d| d.params.get(t.param as usize))
+                .map_or("?", |p| p.name);
+            let who = inner.map_or_else(String::new, |g| node_name(g, t.node));
+            let (lo, hi) = (t.lo, t.hi);
+            let range = move |lo: f32, hi: f32| Message::MacroRange {
+                container: id,
+                index: i,
+                target: t_idx,
+                lo,
+                hi,
+            };
+            block = block.push(
+                column![
+                    row![
+                        text(format!("{who} · {pname}")).size(11).color(TEXT_DIM),
+                        space::horizontal(),
+                        button(text("×").size(11)).padding([0, 6]).style(ghost).on_press(
+                            Message::AssignMacro {
+                                container: id,
+                                index: None,
+                                inner: t.node,
+                                param: t.param
+                            }
+                        ),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        text("de").size(10).color(TEXT_FAINT),
+                        slider(0.0f32..=1.0, lo, move |v| range(v, hi)).step(0.01f32),
+                        text("a").size(10).color(TEXT_FAINT),
+                        slider(0.0f32..=1.0, hi, move |v| range(lo, v)).step(0.01f32),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(2),
+            );
+        }
+        if targets.is_empty() {
+            block = block.push(text("sem alvos").size(10).color(TEXT_FAINT));
+        }
+        col = col.push(block);
+    }
+    col.push(
+        text("Abra o container e escolha a macro em cada parâmetro (seletor no inspector).")
+            .size(11)
+            .color(TEXT_FAINT),
+    )
+    .into()
 }
 
 fn kv<'a>(k: &'a str, v: String) -> Element<'a, Message> {
@@ -67,6 +174,8 @@ fn container_panel(app: &App, id: NodeId) -> Element<'_, Message> {
         text("voices = 1 → sub-patch (sempre ativo); >1 → polifonia com roubo de vozes.")
             .size(11)
             .color(TEXT_FAINT),
+        rule::horizontal(1),
+        macros_panel(app, id),
     ]
     .spacing(6)
     .into()
@@ -98,10 +207,14 @@ fn node_view(app: &App, id: NodeId) -> Element<'_, Message> {
         } else {
             slider.into()
         };
+        let picker = learnable.then(|| macro_picker(app, id, i as u16)).flatten();
+        let picker = picker.unwrap_or_else(|| space::horizontal().width(0).into());
+        let label = macros::macro_name(node, i).unwrap_or(p.name);
         let mut col = column![
             row![
-                text(p.name).size(12).color(TEXT_DIM),
+                text(label).size(12).color(TEXT_DIM),
                 badge,
+                picker,
                 space::horizontal(),
                 text(p.format(value)).size(12)
             ]

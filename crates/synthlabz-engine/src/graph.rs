@@ -23,6 +23,9 @@ pub struct Node {
     /// Inner patch of a container node (poly voice / sub-patch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subgraph: Option<Box<Graph>>,
+    /// Named macros of a container node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<crate::macros::MacroDef>,
 }
 
 impl Node {
@@ -101,7 +104,14 @@ impl Graph {
             (desc.id == nodes::CONTAINER_KIND).then(|| Box::new(nodes::container::default_subgraph()));
         self.nodes.insert(
             id,
-            Node { kind: desc.id.to_string(), pos, params: desc.default_params(), label: None, subgraph },
+            Node {
+                kind: desc.id.to_string(),
+                pos,
+                params: desc.default_params(),
+                label: None,
+                subgraph,
+                macros: Vec::new(),
+            },
         );
         Ok(id)
     }
@@ -192,6 +202,7 @@ impl Graph {
             n.params.clone_from(&node.params);
             n.label.clone_from(&node.label);
             n.subgraph.clone_from(&node.subgraph);
+            n.macros.clone_from(&node.macros);
             map.insert(*id, new);
         }
         for c in &other.cables {
@@ -243,8 +254,10 @@ impl Graph {
                 node.subgraph
                     .get_or_insert_with(|| Box::new(nodes::container::default_subgraph()))
                     .sanitize();
+                crate::macros::sanitize(node);
             } else {
                 node.subgraph = None;
+                node.macros.clear();
             }
             node.params.resize(desc.params.len(), 0.0);
             for (v, p) in node.params.iter_mut().zip(desc.params) {
