@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use synthlabz_engine::Graph;
+use synthlabz_engine::midimap::MidiBinding;
 use synthlabz_engine::session::MixState;
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -22,11 +23,14 @@ pub struct Project {
     pub mix: MixState,
     #[serde(default)]
     pub camera: Option<CameraState>,
+    /// MIDI Learn bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi: Vec<MidiBinding>,
 }
 
 impl Project {
     pub fn new(graph: Graph, mix: MixState, camera: crate::layout::Camera) -> Self {
-        Self { version: FORMAT_VERSION, graph, mix, camera: Some(camera.into()) }
+        Self { version: FORMAT_VERSION, graph, mix, camera: Some(camera.into()), midi: Vec::new() }
     }
 
     pub fn to_ron(&self) -> Result<String, String> {

@@ -62,6 +62,8 @@ pub enum CanvasMsg {
     Fit,
     /// Double-click on a container: edit its inner patch.
     Open(NodeId),
+    /// Right-click on a knob: MIDI Learn.
+    Learn(NodeId, u16),
 }
 
 /// Read-only view of the app state needed to draw and interact.
@@ -74,6 +76,9 @@ pub struct NodeCanvas<'a> {
     pub meters: &'a [[f32; 2]; MIXER_CHANNELS],
     pub library_drag: Option<LibraryItem>,
     pub viewport: Size,
+    /// MIDI-learned knobs and the knob waiting for a controller.
+    pub learned: Vec<(NodeId, u16)>,
+    pub learning: Option<(NodeId, u16)>,
 }
 
 #[derive(Debug, Default)]
@@ -225,6 +230,9 @@ impl canvas::Program<CanvasMsg> for NodeCanvas<'_> {
                 let world = self.camera.to_world(p);
                 let hit = self.hit(world);
 
+                if let (mouse::Button::Right, Hit::Knob(n, k)) = (button, hit) {
+                    return Some(Action::publish(CanvasMsg::Learn(n, k)).and_capture());
+                }
                 if matches!(button, mouse::Button::Middle | mouse::Button::Right)
                     || (button == mouse::Button::Left && state.modifiers.alt())
                 {
@@ -627,8 +635,26 @@ fn draw_node(
         let active = matches!(state.drag, Drag::Knob { node, param, .. } if node == id && param == i as u16)
             || state.hover == Some(Hit::Knob(id, i as u16));
         draw_knob(f, *center, pdesc, value, cat, modulated, active);
+        let key = (id, i as u16);
+        draw_midi_mark(f, *center, cv.learned.contains(&key), cv.learning == Some(key));
     }
     let _ = &l as &NodeLayout;
+}
+
+/// MIDI badge on learned knobs; a MIDI-coloured ring while learning.
+fn draw_midi_mark(f: &mut Frame, c: Point, learned: bool, learning: bool) {
+    if learning {
+        f.stroke(&Path::circle(c, KNOB_R + 5.0), Stroke::default().with_color(MIDI).with_width(2.0));
+        f.fill_text(Text {
+            align_x: Alignment::Center,
+            ..text("MIDI?", Point::new(c.x, c.y - KNOB_R - 11.0), 10.0, MIDI)
+        });
+    }
+    if learned {
+        let p = Point::new(c.x - KNOB_R, c.y - KNOB_R + 2.0);
+        f.fill(&Path::circle(p, 4.5), MIDI);
+        f.fill(&Path::circle(p, 1.8), BG0);
+    }
 }
 
 fn draw_port(f: &mut Frame, pt: Point, ty: SignalType, connected: bool, hovered: bool) {
@@ -949,6 +975,8 @@ mod tests {
             meters: &meters,
             library_drag: drag,
             viewport: SIZE,
+            learned: Vec::new(),
+            learning: None,
         };
         let element: iced::Element<'_, CanvasMsg> =
             iced::widget::canvas(program).width(iced::Fill).height(iced::Fill).into();
@@ -1005,6 +1033,19 @@ mod tests {
         let msgs = run(&g, &BTreeSet::new(), None, vec![moved(in_pt), press(), moved(empty), release()]);
         assert!(msgs.iter().any(|m| matches!(m, CanvasMsg::Disconnect(_))), "{msgs:?}");
         let _ = out_pt;
+    }
+
+    #[test]
+    fn right_click_on_a_knob_starts_midi_learn_and_elsewhere_pans() {
+        let (g, osc, flt) = graph();
+        let (_, _, knob) = port_points(&g, osc, flt);
+        let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+        let msgs = run(&g, &BTreeSet::new(), None, vec![moved(knob), right.clone()]);
+        assert!(matches!(msgs.as_slice(), [CanvasMsg::Learn(n, 1)] if *n == flt), "{msgs:?}");
+        let empty = Point::new(400.0, 650.0);
+        let msgs =
+            run(&g, &BTreeSet::new(), None, vec![moved(empty), right, moved(Point::new(420.0, 660.0))]);
+        assert!(msgs.iter().any(|m| matches!(m, CanvasMsg::Camera(_))), "{msgs:?}");
     }
 
     #[test]

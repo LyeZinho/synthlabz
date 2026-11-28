@@ -3,7 +3,7 @@
 use crate::app::{App, Message};
 use crate::style::*;
 use iced::widget::{
-    Column, button, column, container, row, rule, scrollable, slider, space, text, text_input,
+    Column, button, column, container, mouse_area, row, rule, scrollable, slider, space, text, text_input,
 };
 use iced::{Alignment, Element, Fill};
 use synthlabz_engine::{Graph, InPort, InTarget, NodeId};
@@ -15,6 +15,19 @@ fn node_name(graph: &Graph, id: NodeId) -> String {
         .map(|n| n.label.clone().or_else(|| n.descriptor().map(|d| d.name.to_string())).unwrap_or_default())
         .map(|n| format!("{n} #{}", id.0))
         .unwrap_or_else(|| format!("#{}", id.0))
+}
+
+/// MIDI Learn control of one parameter: mapped source (click to remove),
+/// "learning" state, or a small button to start learning.
+fn midi_badge(app: &App, id: NodeId, param: u16) -> Element<'_, Message> {
+    let target = app.param_ref(id, param);
+    let source = target.as_ref().and_then(|t| app.session.binding_for(t));
+    let (label, color, msg) = match (app.learning_in_scope() == Some((id, param)), source) {
+        (true, _) => ("a aprender… mova um controlo".to_string(), MIDI, Message::Learn(id, param)),
+        (false, Some(src)) => (format!("{}  ×", src.label()), MIDI, Message::Unlearn(id, param)),
+        (false, None) => ("MIDI".to_string(), TEXT_FAINT, Message::Learn(id, param)),
+    };
+    button(text(label).size(10).color(color)).padding([0, 5]).style(ghost).on_press(msg).into()
 }
 
 fn kv<'a>(k: &'a str, v: String) -> Element<'a, Message> {
@@ -73,12 +86,28 @@ fn node_view(app: &App, id: NodeId) -> Element<'_, Message> {
             .map(|c| node_name(graph, c.from.node))
             .collect();
         let pdesc = *p;
+        let learnable = synthlabz_engine::midimap::learnable(node, i);
+        let badge: Element<'_, Message> =
+            if learnable { midi_badge(app, id, i as u16) } else { space::horizontal().width(0).into() };
+        let slider = slider(0.0f32..=1.0, norm, move |n| Message::InspectorParam(id, i, pdesc.from_norm(n)))
+            .step(0.001f32)
+            .default(p.to_norm(p.default))
+            .on_release(Message::InspectorGestureEnd);
+        let slider: Element<'_, Message> = if learnable {
+            mouse_area(slider).on_right_press(Message::Learn(id, i as u16)).into()
+        } else {
+            slider.into()
+        };
         let mut col = column![
-            row![text(p.name).size(12).color(TEXT_DIM), space::horizontal(), text(p.format(value)).size(12)],
-            slider(0.0f32..=1.0, norm, move |n| Message::InspectorParam(id, i, pdesc.from_norm(n)))
-                .step(0.001f32)
-                .default(p.to_norm(p.default))
-                .on_release(Message::InspectorGestureEnd),
+            row![
+                text(p.name).size(12).color(TEXT_DIM),
+                badge,
+                space::horizontal(),
+                text(p.format(value)).size(12)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            slider,
         ]
         .spacing(4);
         if !mods.is_empty() {
@@ -177,6 +206,7 @@ fn overview(app: &App) -> Element<'_, Message> {
         ("Ctrl+Z / Ctrl+Shift+Z", "desfazer / refazer"),
         ("Ctrl+S / Ctrl+O", "guardar / abrir"),
         ("F  ·  duplo-clique vazio", "enquadrar patch"),
+        ("Botão direito num knob", "MIDI Learn"),
         ("Botão direito / meio / Alt", "arrastar o canvas"),
         ("Roda", "zoom"),
         ("Cabo → knob", "modular parâmetro"),
