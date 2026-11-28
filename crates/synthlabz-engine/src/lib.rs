@@ -20,6 +20,7 @@ pub mod compiler;
 pub mod engine;
 pub mod event;
 pub mod graph;
+pub mod grouping;
 pub mod nodes;
 pub mod param;
 pub mod plan;

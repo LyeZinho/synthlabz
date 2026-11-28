@@ -12,6 +12,12 @@ pub struct Preset {
 
 pub static PRESETS: &[Preset] = &[
     Preset {
+        id: "preset.poly_synth",
+        name: "Poly Synth",
+        description: "8-voice Poly Container (open it to edit the voice) → delay → reverb. An LFO sweeps macro 1.",
+        build: poly_synth,
+    },
+    Preset {
         id: "preset.subtractive",
         name: "Subtractive Voice",
         description: "MIDI → VCO → filter (LFO on cutoff) → VCA/ADSR → delay → reverb → output 1.",
@@ -58,7 +64,31 @@ impl Builder {
     }
 }
 
-/// The default patch loaded at start-up.
+/// The default patch loaded at start-up: a playable 8-voice synth.
+pub fn poly_synth() -> Graph {
+    let mut b = Builder { g: Graph::new() };
+    let midi = b.node("midi.in", 0.0, 60.0);
+    let poly = b.node(crate::nodes::CONTAINER_KIND, 240.0, 0.0);
+    let lfo = b.node("mod.lfo", 0.0, 300.0);
+    let delay = b.node("fx.delay", 500.0, 0.0);
+    let verb = b.node("fx.reverb", 760.0, 0.0);
+    let out = b.node("io.output", 1020.0, 60.0);
+    b.g.nodes.get_mut(&poly).expect("added").label = Some("Poly Synth".into());
+    b.wire(midi, 0, poly, 0);
+    b.wire(poly, 0, delay, 0);
+    b.wire(delay, 0, verb, 0);
+    b.wire(verb, 0, out, 0);
+    b.wire(verb, 1, out, 1);
+    b.modulate(lfo, 0, poly, 0); // LFO → macro 1 → filter cutoff inside
+    b.set(lfo, 1, 0.2);
+    b.set(lfo, 3, 0.35);
+    b.set(lfo, 4, 1.0); // unipolar
+    b.set(poly, 0, 0.25); // macro 1
+    b.set(delay, 3, 0.2);
+    b.g
+}
+
+/// Monophonic subtractive voice built from discrete nodes.
 pub fn subtractive_voice() -> Graph {
     let mut b = Builder { g: Graph::new() };
     let midi = b.node("midi.in", 0.0, 120.0);

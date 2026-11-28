@@ -74,10 +74,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let mut list = Column::new().spacing(3);
     let q = app.search.as_str();
+    // Only what can be placed in the scope being edited.
+    let inside = !app.session.scope().is_empty();
+    let placeable = |d: &&NodeDescriptor| synthlabz_engine::nodes::allowed(d.id, inside);
 
     // Favourites.
-    let favs: Vec<&NodeDescriptor> =
-        registry().iter().filter(|d| app.favorites.contains(d.id) && node_matches(q, d)).collect();
+    let favs: Vec<&NodeDescriptor> = registry()
+        .iter()
+        .filter(placeable)
+        .filter(|d| app.favorites.contains(d.id) && node_matches(q, d))
+        .collect();
     if !favs.is_empty() {
         list = list.push(section("★ FAVORITOS".into(), false, None));
         for d in favs {
@@ -91,9 +97,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
     }
 
+    // The user's saved sub-patches (top level only: containers do not nest).
+    let mine: Vec<_> =
+        app.user_library.iter().enumerate().filter(|(_, p)| !inside && matches(q, &[&p.name])).collect();
+    if !mine.is_empty() {
+        list = list.push(section("A MINHA BIBLIOTECA".into(), false, None));
+        for (i, p) in mine {
+            list = list.push(item(LibraryItem::User(i), &p.name, "Sub-patch guardado por si", GATE, None));
+        }
+    }
+
     // Sub-patch presets.
     let preset_hits: Vec<_> =
-        presets::PRESETS.iter().filter(|p| matches(q, &[p.name, p.description])).collect();
+        presets::PRESETS.iter().filter(|p| !inside && matches(q, &[p.name, p.description])).collect();
     if !preset_hits.is_empty() {
         list = list.push(section("SUB-PATCHES".into(), false, None));
         for p in preset_hits {
@@ -103,7 +119,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     for cat in Category::ALL {
         let nodes: Vec<&NodeDescriptor> =
-            registry().iter().filter(|d| d.category == cat && node_matches(q, d)).collect();
+            registry().iter().filter(placeable).filter(|d| d.category == cat && node_matches(q, d)).collect();
         if nodes.is_empty() {
             continue;
         }

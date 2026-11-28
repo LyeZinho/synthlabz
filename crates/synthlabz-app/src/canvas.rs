@@ -23,6 +23,8 @@ use synthlabz_engine::{
 pub enum LibraryItem {
     Node(&'static str),
     Preset(&'static str),
+    /// Index into the user's saved sub-patch library.
+    User(usize),
 }
 
 impl LibraryItem {
@@ -30,6 +32,7 @@ impl LibraryItem {
         match self {
             LibraryItem::Node(id) => nodes::find(id).map(|d| d.name).unwrap_or(id),
             LibraryItem::Preset(id) => synthlabz_engine::presets::find(id).map(|p| p.name).unwrap_or(id),
+            LibraryItem::User(_) => "Sub-patch",
         }
     }
 }
@@ -38,19 +41,27 @@ impl LibraryItem {
 pub enum CanvasMsg {
     Camera(Camera),
     Viewport(Size),
-    Select { ids: Vec<NodeId>, additive: bool },
+    Select {
+        ids: Vec<NodeId>,
+        additive: bool,
+    },
     ClearSelection,
     SelectCable(Option<Cable>),
     BeginMove,
     MoveSelection(Vector),
     Connect(OutPort, InPort),
     Disconnect(Cable),
-    Rewire { old: Cable, to: InPort },
+    Rewire {
+        old: Cable,
+        to: InPort,
+    },
     BeginParam,
     Param(NodeId, u16, f32),
     ResetParam(NodeId, u16),
     Drop(LibraryItem, Point),
     Fit,
+    /// Double-click on a container: edit its inner patch.
+    Open(NodeId),
 }
 
 /// Read-only view of the app state needed to draw and interact.
@@ -232,6 +243,11 @@ impl canvas::Program<CanvasMsg> for NodeCanvas<'_> {
                     let msg = match hit {
                         Hit::Knob(n, p) => Some(CanvasMsg::ResetParam(n, p)),
                         Hit::Cable(c) => Some(CanvasMsg::Disconnect(c)),
+                        Hit::Header(n) | Hit::Body(n)
+                            if self.graph.nodes.get(&n).is_some_and(|x| x.is_container()) =>
+                        {
+                            Some(CanvasMsg::Open(n))
+                        }
                         Hit::None => Some(CanvasMsg::Fit),
                         _ => None,
                     };
@@ -515,6 +531,13 @@ fn text(content: impl Into<String>, position: Point, size: f32, color: Color) ->
     }
 }
 
+/// "POLY ×N" for poly containers, "SUB" for sub-patches.
+fn container_badge(node: &Node) -> Option<String> {
+    let voices = node.params.get(synthlabz_engine::nodes::container::PARAM_VOICES)?.round();
+    let badge = if voices > 1.0 { format!("POLY ×{voices}") } else { "SUB".into() };
+    node.is_container().then_some(badge)
+}
+
 fn draw_node(
     f: &mut Frame,
     cv: &NodeCanvas<'_>,
@@ -528,6 +551,20 @@ fn draw_node(
     let selected = cv.selection.contains(&id);
     let r = l.rect;
 
+    // Containers look like a stack of cards.
+    if node.is_container() {
+        for k in [2.0, 1.0] {
+            let o = 5.0 * k;
+            f.fill(
+                &Path::rounded_rectangle(Point::new(r.x + o, r.y - o), r.size(), 10.0.into()),
+                mix(BG2, cat, 0.08 * k),
+            );
+            f.stroke(
+                &Path::rounded_rectangle(Point::new(r.x + o, r.y - o), r.size(), 10.0.into()),
+                Stroke::default().with_color(with_alpha(cat, 0.35)).with_width(1.0),
+            );
+        }
+    }
     // Shadow + body.
     f.fill(
         &Path::rounded_rectangle(Point::new(r.x + 2.0, r.y + 6.0), r.size(), 10.0.into()),
@@ -549,7 +586,7 @@ fn draw_node(
     f.fill_text(Text {
         align_x: Alignment::Right,
         ..text(
-            format!("#{}", id.0),
+            container_badge(node).unwrap_or_else(|| format!("#{}", id.0)),
             Point::new(r.x + r.width - 10.0, r.y + HEADER_H / 2.0 - 1.0),
             10.5,
             TEXT_FAINT,

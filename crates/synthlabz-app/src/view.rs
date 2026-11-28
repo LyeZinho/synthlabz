@@ -11,11 +11,12 @@ fn pane_body(app: &App, kind: PaneKind) -> Element<'_, Message> {
         PaneKind::Library => crate::drawer::view(app),
         PaneKind::Canvas => {
             let program = NodeCanvas {
-                graph: app.session.graph(),
+                graph: app.session.scoped_graph(),
                 camera: app.camera,
                 selection: &app.selection,
                 selected_cable: app.selected_cable,
-                feedback: app.session.feedback_cables(),
+                // Feedback analysis is for the top level only.
+                feedback: if app.session.scope().is_empty() { app.session.feedback_cables() } else { &[] },
                 meters: &app.meters.channels,
                 library_drag: app.library_drag,
                 viewport: app.viewport,
@@ -29,13 +30,34 @@ fn pane_body(app: &App, kind: PaneKind) -> Element<'_, Message> {
     }
 }
 
+/// "Patch › Poly Synth" — each crumb jumps back to that level.
+fn breadcrumb(app: &App) -> Element<'_, Message> {
+    let names = app.breadcrumb();
+    if names.is_empty() {
+        return space::horizontal().width(0).into();
+    }
+    let depth = names.len();
+    let crumb = |label: String, level: usize| -> Element<'_, Message> {
+        let current = level == depth;
+        let t = text(label).size(11).color(if current { ACCENT } else { TEXT_DIM });
+        let b = button(t).padding([2, 6]).style(ghost);
+        if current { b.into() } else { b.on_press(Message::ExitScope(level)).into() }
+    };
+    let mut r = row![crumb("Patch".into(), 0)].spacing(2).align_y(Alignment::Center);
+    for (i, name) in names.into_iter().enumerate() {
+        r = r.push(text("›").size(11).color(TEXT_FAINT)).push(crumb(name, i + 1));
+    }
+    container(r).padding([0, 4]).style(lcd).into()
+}
+
 fn title_extra(app: &App, kind: PaneKind) -> Element<'_, Message> {
     match kind {
         PaneKind::Canvas => row![
+            breadcrumb(app),
             text(format!(
                 "{} nodes · {} cabos",
-                app.session.graph().nodes.len(),
-                app.session.graph().cables.len()
+                app.session.scoped_graph().nodes.len(),
+                app.session.scoped_graph().cables.len()
             ))
             .size(11)
             .color(TEXT_FAINT),

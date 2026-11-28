@@ -33,19 +33,70 @@ pub struct NodeInstance {
 
 impl NodeInstance {
     pub fn new(desc: &NodeDescriptor, values: &[f32], sample_rate: f32) -> Self {
+        Self::with_processor(desc, values, sample_rate, (desc.factory)(sample_rate))
+    }
+
+    /// Wraps an already built processor (containers).
+    pub fn with_processor(
+        desc: &NodeDescriptor,
+        values: &[f32],
+        sample_rate: f32,
+        processor: Box<dyn Processor>,
+    ) -> Self {
         let filler = crate::types::ParamDesc::linear("", 0.0, 1.0, 0.0, "");
         let params = std::array::from_fn(|i| match desc.params.get(i) {
             Some(d) => ParamState::new(*d, values.get(i).copied().unwrap_or(d.default), sample_rate),
             None => ParamState::new(filler, 0.0, sample_rate),
         });
         Self {
-            processor: (desc.factory)(sample_rate),
+            processor,
             params,
             n_inputs: desc.inputs.len(),
             n_outputs: desc.outputs.len(),
             n_params: desc.params.len(),
         }
     }
+}
+
+impl NodeInstance {
+    pub(crate) fn set_param(&mut self, param: usize, value: f32) {
+        if param < self.n_params {
+            self.params[param].set(value);
+        }
+    }
+
+    /// Sets a parameter without smoothing (the node is not producing sound).
+    pub(crate) fn set_param_now(&mut self, param: usize, value: f32) {
+        if param < self.n_params {
+            self.params[param].set(value);
+            self.params[param].current = self.params[param].target;
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.processor.reset();
+    }
+}
+
+/// Instantiates the processor for `node`, including containers (whose inner
+/// graph is compiled here). `monitor` receives live voice activity.
+pub fn instantiate(
+    node: &crate::graph::Node,
+    sample_rate: f32,
+    monitor: Option<Arc<crate::nodes::container::VoiceMonitor>>,
+) -> Result<NodeInstance, crate::nodes::container::BuildError> {
+    use crate::nodes::container::{BuildError, Container, PARAM_VOICES};
+    let desc = node.descriptor().ok_or(BuildError::Compile(crate::compiler::CompileError::UnknownKind(
+        crate::graph::NodeId(u32::MAX),
+    )))?;
+    if node.is_container() {
+        let empty = crate::graph::Graph::new();
+        let inner = node.subgraph.as_deref().unwrap_or(&empty);
+        let voices = node.params.get(PARAM_VOICES).copied().unwrap_or(1.0).round() as usize;
+        let c = Container::build(inner, voices, sample_rate, monitor.unwrap_or_default())?;
+        return Ok(NodeInstance::with_processor(desc, &node.params, sample_rate, Box::new(c)));
+    }
+    Ok(NodeInstance::new(desc, &node.params, sample_rate))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +127,13 @@ pub enum Command {
     },
     SetParam {
         slot: u32,
+        param: u16,
+        value: f32,
+    },
+    /// Parameter of node `inner` inside the container in `slot`.
+    SetInnerParam {
+        slot: u32,
+        inner: u32,
         param: u16,
         value: f32,
     },
@@ -410,6 +468,11 @@ impl AudioEngine {
                         self.retire(Garbage::Node(old));
                     }
                 }
+                Command::SetInnerParam { slot, inner, param, value } => {
+                    if let Some(Some(n)) = self.nodes.get_mut(slot as usize) {
+                        n.processor.set_inner_param(inner, param, value);
+                    }
+                }
                 Command::SetParam { slot, param, value } => {
                     if let Some(Some(n)) = self.nodes.get_mut(slot as usize)
                         && (param as usize) < n.n_params
@@ -661,7 +724,7 @@ impl Pool {
 }
 
 /// Executes every step of `plan` for one chunk.
-fn run_plan(
+pub(crate) fn run_plan(
     plan: &mut Plan,
     nodes: &mut [Option<Box<NodeInstance>>],
     events: &[TimedEvent],
